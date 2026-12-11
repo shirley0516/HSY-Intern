@@ -1,0 +1,13 @@
+{
+  "dataset_version": "1",
+  "dataset_dir": "dataset",
+  "pool_path": "LX_STK_POOL_BASIC/advanceWholeMarketNew.parquet",
+  "ms_bars_per_day": 8,
+  "label_start": 1,
+  "label_end": 11,
+  "winsorize_method": "mad",
+  "mad_n": 3.0,
+  "quantile_limits": [0.01, 0.99],
+  "neutralize_label": true,
+  "min_stocks_per_day": 30
+}

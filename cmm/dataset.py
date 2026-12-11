@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from cmm.config import (
+    DEFAULT_FEATURE_NAN_TOLERANCE,
+    DEFAULT_SEQ_LEN,
+    DatasetConfig,
+    FreqType,
+)
+from cmm.preprocess import (
+    fill_and_filter_kline_window,
+    make_time_decay,
+    normalize_kline_window,
+    preprocess_cross_section_matrix,
+)
+
+_CACHE_FORMAT_VERSION = "cmm_x_cache_v1"
+_X_DTYPE = "<f4"
+
+
+@dataclass
+class CrossSectionSample:
+    date: str
+    stock: np.ndarray        # (N,) str
+    x: torch.Tensor          # (N, L, 6) float32
+    r: torch.Tensor          # (N, T) float32
+    lam: torch.Tensor        # (T,) float32
+    y: torch.Tensor          # (N,) float32 (neutralized & standardized label)
+
+
+def load_panel_meta(dataset_dir: str | Path) -> Dict[str, Any]:
+    with open(Path(dataset_dir) / "meta.json", "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read_dataset_version(dataset_dir: str | Path) -> str:
+    base = Path(dataset_dir)
+    cfg_path = base / "config.json"
+    if cfg_path.is_file():
+        return str(DatasetConfig.from_json(cfg_path).dataset_version)
+    meta = load_panel_meta(base)
+    return str(meta["dataset_version"])
+
+
+def feature_cache_spec(
+    dataset_dir: str | Path,
+    freq: FreqType,
+    L: Optional[int] = None,
+    week_bar_days: int = 5,
+    feature_nan_tolerance: int = DEFAULT_FEATURE_NAN_TOLERANCE,
+    winsorize_method: Literal["mad", "quantile"] = "mad",
+    mad_n: float = 3.0,
+    quantile_limits: Tuple[float, float] = (0.01, 0.99),
+) -> Dict[str, Any]:
+    """Build canonical cache spec distinguishing all feature-defining parameters."""
+    if feature_nan_tolerance < 0:
+        raise ValueError(f"feature_nan_tolerance 必须 >= 0，得到 {feature_nan_tolerance}")
+    meta = load_panel_meta(dataset_dir)
+    dates = list(meta["dates"])
+    seq_len = DEFAULT_SEQ_LEN[freq] if L is None else int(L)
+    if seq_len <= 0:
+        raise ValueError(f"窗口长度 L 必须 > 0，得到 {seq_len}")
+    return {
+        "cache_format": _CACHE_FORMAT_VERSION,
+        "dataset_version": read_dataset_version(dataset_dir),
+        "freq": str(freq),
+        "L": seq_len,
+        "week_bar_days": int(week_bar_days),
+        "feature_nan_tolerance": int(feature_nan_tolerance),
+        "winsorize_method": str(winsorize_method),
+        "mad_n": float(mad_n),
+        "quantile_limits": [float(quantile_limits[0]), float(quantile_limits[1])],
+        "n_dates": int(meta["n_dates"]),
+        "n_stocks": int(meta["n_stocks"]),
+        "first_date": str(dates[0]),
+        "last_date": str(dates[-1]),
+    }
+
+
+def feature_cache_key(spec: Dict[str, Any]) -> str:
+    """Return deterministic, human-readable + SHA-256 cache directory name."""
+    encoded = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
+    return (
+        f"{spec['freq']}_d{spec['dataset_version']}_L{spec['L']}"
+        f"_w{spec['week_bar_days']}_tol{spec['feature_nan_tolerance']}"
+        f"_{spec['winsorize_method']}_{digest}"
+    )
+
+
+def _save_npy_atomic(path: Path, arr: np.ndarray) -> None:
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    with open(tmp, "wb") as f:
+        np.save(f, arr)
+        f.flush()
+    os.replace(tmp, path)
+
+
+def _slice_rolling_week_x(
+    daily: np.ndarray,
+    daily_vol: np.ndarray,
+    day_idx: int,
+    stock_idx: np.ndarray,
+    n_bars: int,
+    bar_days: int,
+) -> np.ndarray:
+    """Vectorized rolling `bar_days`-trading-day OHLCV+turnover aggregation.
+
+    Returns shape (N, n_bars, 6) in order [high, open, low, close, vwap, turnover].
+    """
+    total_days = n_bars * bar_days
+    start = day_idx - total_days + 1
+    sub = np.asarray(daily[start : day_idx + 1, stock_idx, :], dtype=np.float64)
+    sub = sub.reshape(n_bars, bar_days, len(stock_idx), 6)
+    vol = np.asarray(daily_vol[start : day_idx + 1, stock_idx], dtype=np.float64)
+    vol = vol.reshape(n_bars, bar_days, len(stock_idx))
+
+    # high / low across bar_days (axis 1)
+    hi_slice = sub[:, :, :, 0]
+    lo_slice = sub[:, :, :, 2]
+    all_nan_hi = np.all(~np.isfinite(hi_slice), axis=1)
+    all_nan_lo = np.all(~np.isfinite(lo_slice), axis=1)
+    w_hi = np.where(
+        all_nan_hi,
+        np.nan,
+        np.nanmax(np.where(all_nan_hi[:, None, :], 0.0, hi_slice), axis=1),
+    )
+    w_lo = np.where(
+        all_nan_lo,
+        np.nan,
+        np.nanmin(np.where(all_nan_lo[:, None, :], 0.0, lo_slice), axis=1),
+    )
+
+    # First finite open & last finite close within each bar chunk
+    op_slice = sub[:, :, :, 1]
+    op_valid = np.isfinite(op_slice)
+    first_op_i = np.argmax(op_valid, axis=1)
+    has_op = np.any(op_valid, axis=1)
+    grid_k = np.arange(n_bars)[:, None]
+    grid_n = np.arange(len(stock_idx))[None, :]
+    w_op = np.where(has_op, op_slice[grid_k, first_op_i, grid_n], np.nan)
+
+    cl_slice = sub[:, :, :, 3]
+    cl_valid = np.isfinite(cl_slice)
+    last_cl_i = bar_days - 1 - np.argmax(cl_valid[:, ::-1, :], axis=1)
+    has_cl = np.any(cl_valid, axis=1)
+    w_cl = np.where(has_cl, cl_slice[grid_k, last_cl_i, grid_n], np.nan)
+
+    # Volume-weighted adjusted VWAP (daily_vol is volumeA)
+    vw_slice = sub[:, :, :, 4]
+    valid_vw = np.isfinite(vw_slice) & np.isfinite(vol) & (vol > 0)
+    sum_vol = np.sum(np.where(valid_vw, vol, 0.0), axis=1)
+    num_vw = np.sum(np.where(valid_vw, vw_slice * vol, 0.0), axis=1)
+    w_vwap = np.where(sum_vol > 0, num_vw / np.where(sum_vol > 0, sum_vol, 1.0), np.nan)
+
+    # Turnover sum across bar_days
+    to_slice = sub[:, :, :, 5]
+    any_to = np.any(np.isfinite(to_slice), axis=1)
+    w_to = np.where(any_to, np.nansum(to_slice, axis=1), np.nan)
+
+    # Stack (n_bars, N, 6) -> transpose to (N, n_bars, 6)
+    return np.stack([w_hi, w_op, w_lo, w_cl, w_vwap, w_to], axis=-1).transpose(1, 0, 2)
+
+
+def _cache_is_ready(target_dir: Path, expected_spec: Dict[str, Any]) -> bool:
+    meta_path = target_dir / "meta.json"
+    required = ("x.bin", "stock_idx.npy", "day_offsets.npy")
+    if not meta_path.is_file() or not all((target_dir / name).is_file() for name in required):
+        return False
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    if meta.get("spec") != expected_spec:
+        raise ValueError(
+            f"缓存目录 {target_dir} 的 meta.json spec 与当前配置不匹配"
+        )
+    return True
+
+
+def _build_feature_cache(
+    base: Path,
+    target_dir: Path,
+    spec: Dict[str, Any],
+    key: str,
+    freq: FreqType,
+    week_bar_days: int,
+    feature_nan_tolerance: int,
+    winsorize_method: Literal["mad", "quantile"],
+    mad_n: float,
+    quantile_limits: Tuple[float, float],
+) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    meta = load_panel_meta(base)
+    dates: List[str] = list(meta["dates"])
+    D = int(meta["n_dates"])
+    n_features = len(meta["features"])
+    bars_per_day = int(meta["ms_bars_per_day"])
+    seq_len = int(spec["L"])
+
+    valid_mask = np.load(base / "valid_mask.npy", mmap_mode="r")
+    daily: Optional[np.ndarray] = None
+    daily_vol: Optional[np.ndarray] = None
+    bar30m: Optional[np.ndarray] = None
+    ms_valid: Optional[np.ndarray] = None
+    days_needed = 0
+
+    if freq == "day":
+        daily = np.load(base / "daily.npy", mmap_mode="r")
+        x_start = seq_len - 1
+    elif freq == "week":
+        daily = np.load(base / "daily.npy", mmap_mode="r")
+        daily_vol = np.load(base / "daily_vol.npy", mmap_mode="r")
+        x_start = seq_len * week_bar_days - 1
+    elif freq == "ms":
+        bar30m = np.load(base / "bar30m.npy", mmap_mode="r")
+        ms_valid = np.load(base / "ms_valid.npy")
+        days_needed = (seq_len + bars_per_day - 1) // bars_per_day
+        x_start = days_needed - 1
+    else:
+        raise ValueError(f"Unsupported freq: {freq}")
+
+    x_path = target_dir / "x.bin"
+    x_tmp = target_dir / f"x.bin.tmp.{os.getpid()}"
+    stock_idx_chunks: List[np.ndarray] = []
+    day_offsets = np.zeros(D + 1, dtype=np.int64)
+
+    total_rows = 0
+    cached_days = 0
+    total_candidates = 0
+    dropped_samples = 0
+
+    try:
+        with open(x_tmp, "wb") as fx:
+            for t in range(D):
+                day_offsets[t] = total_rows
+                if t < x_start:
+                    continue
+                if ms_valid is not None and not bool(
+                    ms_valid[t - days_needed + 1 : t + 1].all()
+                ):
+                    continue
+
+                stock_idx = np.flatnonzero(valid_mask[t])
+                n_cand = len(stock_idx)
+                if n_cand < 2:
+                    continue
+                total_candidates += n_cand
+
+                if freq == "day":
+                    assert daily is not None
+                    x_raw = np.asarray(
+                        daily[t - seq_len + 1 : t + 1, stock_idx, :], dtype=np.float64
+                    ).transpose(1, 0, 2)
+                elif freq == "week":
+                    assert daily is not None and daily_vol is not None
+                    x_raw = _slice_rolling_week_x(
+                        daily=daily,
+                        daily_vol=daily_vol,
+                        day_idx=t,
+                        stock_idx=stock_idx,
+                        n_bars=seq_len,
+                        bar_days=week_bar_days,
+                    )
+                else:  # ms
+                    assert bar30m is not None
+                    sub = np.asarray(
+                        bar30m[t - days_needed + 1 : t + 1, :, stock_idx, :],
+                        dtype=np.float64,
+                    )
+                    x_raw = sub.transpose(2, 0, 1, 3).reshape(n_cand, -1, n_features)[
+                        :, -seq_len:, :
+                    ]
+
+                x_filled, keep = fill_and_filter_kline_window(
+                    x_raw, feature_nan_tolerance=feature_nan_tolerance
+                )
+                kept_idx = stock_idx[keep]
+                dropped_samples += n_cand - len(kept_idx)
+                if len(kept_idx) < 2:
+                    continue
+
+                x_norm = normalize_kline_window(x_filled)
+                x_cs = preprocess_cross_section_matrix(
+                    x_norm,
+                    method=winsorize_method,
+                    mad_n=mad_n,
+                    quantile_limits=quantile_limits,
+                    fill_value=None,
+                )
+                if not np.isfinite(x_cs).all():
+                    raise ValueError(
+                        f"标准化后 x 仍存在非有限值: freq={freq}, day={dates[t]}"
+                    )
+
+                fx.write(np.ascontiguousarray(x_cs, dtype=_X_DTYPE).tobytes(order="C"))
+                stock_idx_chunks.append(kept_idx.astype(np.int32))
+                total_rows += len(kept_idx)
+                cached_days += 1
+
+            day_offsets[D] = total_rows
+            if total_rows == 0:
+                raise ValueError(
+                    f"特征缓存无任何有效样本: freq={freq}, L={seq_len}, "
+                    f"feature_nan_tolerance={feature_nan_tolerance}"
+                )
+            fx.flush()
+    except Exception:
+        if x_tmp.exists():
+            x_tmp.unlink()
+        raise
+
+    os.replace(x_tmp, x_path)
+    _save_npy_atomic(target_dir / "stock_idx.npy", np.concatenate(stock_idx_chunks))
+    _save_npy_atomic(target_dir / "day_offsets.npy", day_offsets)
+
+    cache_meta = {
+        "cache_key": key,
+        "spec": spec,
+        "x_shape": [int(total_rows), int(seq_len), int(n_features)],
+        "x_dtype": _X_DTYPE,
+        "total_rows": int(total_rows),
+        "cached_days": int(cached_days),
+        "total_candidates": int(total_candidates),
+        "dropped_samples": int(dropped_samples),
+    }
+    meta_tmp = target_dir / f"meta.json.tmp.{os.getpid()}"
+    with open(meta_tmp, "w", encoding="utf-8") as fm:
+        json.dump(cache_meta, fm, ensure_ascii=False, indent=2)
+        fm.flush()
+    os.replace(meta_tmp, target_dir / "meta.json")
+
+
+def ensure_feature_cache(
+    dataset_dir: str | Path,
+    freq: FreqType,
+    L: Optional[int] = None,
+    week_bar_days: int = 5,
+    feature_nan_tolerance: int = DEFAULT_FEATURE_NAN_TOLERANCE,
+    winsorize_method: Literal["mad", "quantile"] = "mad",
+    mad_n: float = 3.0,
+    quantile_limits: Tuple[float, float] = (0.01, 0.99),
+    cache_dir: Optional[str | Path] = None,
+) -> Path:
+    """构建（仅一次）或复用按频率缓存的预处理特征 `x`（唯一建缓存入口）。
+
+    仅读取 `dataset_dir` 下的面板 `.npy`（不读 `chunks/`），依次执行：
+      1) 按频率切片 / 聚合 K 线
+      2) 按股缺失过滤与六列前向填充（`feature_nan_tolerance`）
+      3) 窗口内价格归一化（`normalize_kline_window`）
+      4) 截面去极值 + z-score 标准化（不填 0）
+
+    按天拼接落盘至 `<cache_root>/<cache_key>/`（带文件锁避免并发冷缓存重复计算）：
+      - `x.bin`           : 原始 `float32` 流式拼接数组，shape 记在 `meta.json`，读取用 `np.memmap`
+      - `stock_idx.npy`   : `(total_rows,)` `int32`，对应面板股票行号
+      - `day_offsets.npy` : `(D + 1,)` `int64`，按交易日下标 `t` 索引的前缀和偏移
+      - `meta.json`       : spec、shape 与统计信息（最后原子替换写入）
+    """
+    base = Path(dataset_dir)
+    spec = feature_cache_spec(
+        dataset_dir=base,
+        freq=freq,
+        L=L,
+        week_bar_days=week_bar_days,
+        feature_nan_tolerance=feature_nan_tolerance,
+        winsorize_method=winsorize_method,
+        mad_n=mad_n,
+        quantile_limits=quantile_limits,
+    )
+    key = feature_cache_key(spec)
+    cache_root = Path(cache_dir) if cache_dir is not None else base / "cache"
+    target_dir = cache_root / key
+
+    if _cache_is_ready(target_dir, spec):
+        return target_dir
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_root / f".{key}.lock"
+    with open(lock_path, "w", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        if not _cache_is_ready(target_dir, spec):
+            _build_feature_cache(
+                base=base,
+                target_dir=target_dir,
+                spec=spec,
+                key=key,
+                freq=freq,
+                week_bar_days=week_bar_days,
+                feature_nan_tolerance=feature_nan_tolerance,
+                winsorize_method=winsorize_method,
+                mad_n=mad_n,
+                quantile_limits=quantile_limits,
+            )
+    return target_dir
+
+
+def compute_eligible_day_indices(
+    cache_path: str | Path,
+    T: int = 20,
+    min_stocks_per_day: int = 30,
+) -> List[int]:
+    """从已建好的特征缓存目录返回满足历史长度 `T` 与最小股票数的可用交易日下标。"""
+    cpath = Path(cache_path)
+    day_offsets = np.load(cpath / "day_offsets.npy")
+    counts = np.diff(day_offsets)
+    D = len(counts)
+    start_idx = T - 1  # need T past daily returns r_cs[t - T + 1 .. t]
+    eligible = [t for t in range(start_idx, D) if int(counts[t]) >= min_stocks_per_day]
+    if not eligible:
+        raise ValueError(
+            f"无可用样本日: cache={cpath.name}, D={D}, start_idx={start_idx}, "
+            f"min_stocks={min_stocks_per_day}"
+        )
+    return eligible
+
+
+def split_indices_by_time(
+    day_indices: Sequence[int],
+    train_ratio: float = 0.6,
+    val_ratio: float = 0.2,
+    purge_days: int = 11,
+) -> Tuple[List[int], List[int], List[int]]:
+    """Chronologically split trading-day indices into train / val / test with purge gaps.
+
+    Purge gaps enforce at least `purge_days + 1` trading-day offset between adjacent splits
+    so multi-day overlapping labels (e.g. T+1..T+11) never leak across boundaries.
+    """
+    ordered = sorted(int(i) for i in day_indices)
+    n = len(ordered)
+    usable = n - 2 * purge_days
+    if usable < 3:
+        raise ValueError(f"样本日数 {n} 不足，无法保留两段 purge_days={purge_days}")
+
+    n_train = int(usable * train_ratio)
+    n_val = int(usable * val_ratio)
+    train_end = n_train
+    val_start = train_end + purge_days
+    val_end = val_start + n_val
+    test_start = val_end + purge_days
+
+    train_idx = ordered[:train_end]
+    val_idx = ordered[val_start:val_end]
+    test_idx = ordered[test_start:]
+
+    if not train_idx or not val_idx or not test_idx:
+        raise ValueError(
+            f"切分后存在空集合: total={n}, train={len(train_idx)}, "
+            f"val={len(val_idx)}, test={len(test_idx)}, purge={purge_days}"
+        )
+    return train_idx, val_idx, test_idx
+
+
+class CMMPanelDataset(Dataset):
+    """按交易日读取按天拼接的特征缓存，并按缓存股票行号从 `r_cs.npy`/`y_label.npy` 切片。
+
+    仅接收由 `ensure_feature_cache` 建好的缓存目录，不重复构建缓存，不读 `chunks/`。
+    """
+
+    def __init__(
+        self,
+        dataset_dir: str | Path,
+        cache_path: str | Path,
+        day_indices: Sequence[int],
+        T: int = 20,
+        half_life: float = 10.0,
+        mmap: bool = True,
+    ) -> None:
+        self.base_dir = Path(dataset_dir)
+        self.cache_path = Path(cache_path)
+        self.day_indices = [int(i) for i in day_indices]
+        if not self.day_indices:
+            raise ValueError("day_indices 不能为空")
+
+        self.T = T
+        self.half_life = half_life
+        self.mmap = mmap
+
+        with open(self.cache_path / "meta.json", "r", encoding="utf-8") as f:
+            cache_meta = json.load(f)
+        self._x_shape: Tuple[int, ...] = tuple(int(v) for v in cache_meta["x_shape"])
+        self._x_dtype: str = str(cache_meta["x_dtype"])
+
+        meta = load_panel_meta(self.base_dir)
+        self.all_dates: List[str] = list(meta["dates"])
+        self.all_stocks: np.ndarray = np.asarray(meta["stocks"], dtype=str)
+        self.lam_tensor = torch.from_numpy(make_time_decay(self.T, self.half_life))
+
+        # Lazy-open arrays (safe across multiprocessing DataLoader workers)
+        self._x_cache: Optional[np.ndarray] = None
+        self._stock_idx: Optional[np.ndarray] = None
+        self._day_offsets: Optional[np.ndarray] = None
+        self._r_cs: Optional[np.ndarray] = None
+        self._y_label: Optional[np.ndarray] = None
+
+    @property
+    def dates(self) -> List[str]:
+        return [self.all_dates[i] for i in self.day_indices]
+
+    def _ensure_open(self) -> None:
+        if self._x_cache is not None:
+            return
+        mode = "r" if self.mmap else None
+        if self.mmap:
+            self._x_cache = np.memmap(
+                self.cache_path / "x.bin",
+                dtype=self._x_dtype,
+                mode="r",
+                shape=self._x_shape,
+            )
+        else:
+            self._x_cache = np.fromfile(
+                self.cache_path / "x.bin", dtype=self._x_dtype
+            ).reshape(self._x_shape)
+        self._stock_idx = np.load(self.cache_path / "stock_idx.npy", mmap_mode=mode)
+        self._day_offsets = np.load(self.cache_path / "day_offsets.npy")
+        self._r_cs = np.load(self.base_dir / "r_cs.npy", mmap_mode=mode)
+        self._y_label = np.load(self.base_dir / "y_label.npy", mmap_mode=mode)
+
+    def __len__(self) -> int:
+        return len(self.day_indices)
+
+    def __getitem__(self, idx: int) -> CrossSectionSample:
+        self._ensure_open()
+        assert self._x_cache is not None
+        assert self._stock_idx is not None
+        assert self._day_offsets is not None
+        assert self._r_cs is not None
+        assert self._y_label is not None
+
+        t = self.day_indices[idx]
+        start = int(self._day_offsets[t])
+        end = int(self._day_offsets[t + 1])
+        if end <= start:
+            raise ValueError(
+                f"缓存中交易日 {self.all_dates[t]} (idx={t}) 无有效样本"
+            )
+
+        stock_idx = np.asarray(self._stock_idx[start:end], dtype=np.int64)
+        stocks = self.all_stocks[stock_idx]
+        x_np = np.array(self._x_cache[start:end], dtype=np.float32, copy=True)
+        r_np = np.array(
+            self._r_cs[t - self.T + 1 : t + 1, stock_idx].T,
+            dtype=np.float32,
+            copy=True,
+        )
+        y_np = np.array(self._y_label[t, stock_idx], dtype=np.float32, copy=True)
+
+        return CrossSectionSample(
+            date=self.all_dates[t],
+            stock=stocks,
+            x=torch.from_numpy(x_np),
+            r=torch.from_numpy(r_np),
+            lam=self.lam_tensor,
+            y=torch.from_numpy(y_np),
+        )

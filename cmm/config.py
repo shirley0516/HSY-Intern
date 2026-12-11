@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any, Dict, Literal, Optional, Tuple, Type, TypeVar
+
+FreqType = Literal["week", "day", "ms"]
+GateMode = Literal["last_step", "per_step"]
+WeightAct = Literal["softmax", "sigmoid"]
+LossType = Literal["neg_ic", "mse"]
+
+DEFAULT_SEQ_LEN = {
+    "day": 20,
+    "week": 20,  # 20 rolling 5-trading-day bars
+    "ms": 40,    # 40 half-hour bars (5 trading days * 8 bars/day)
+}
+
+DEFAULT_SEEDS: Tuple[int, ...] = (3407, 0, 42, 1, 2, 1234)
+DEFAULT_FEATURE_NAN_TOLERANCE: int = 2
+
+TConfig = TypeVar("TConfig")
+
+
+def _from_dict(cls: Type[TConfig], data: Dict[str, Any]) -> TConfig:
+    valid_names = {f.name for f in fields(cls)}  # type: ignore[arg-type]
+    unknown = set(data) - valid_names
+    if unknown:
+        raise ValueError(f"{cls.__name__} 存在未知配置项: {sorted(unknown)}")
+    parsed: Dict[str, Any] = {}
+    for k, v in data.items():
+        if k == "quantile_limits" and isinstance(v, list):
+            v = tuple(float(x) for x in v)
+        elif k == "seeds" and isinstance(v, (list, tuple)):
+            v = tuple(int(x) for x in v)
+        elif k in ("dataset_version", "model_version"):
+            v = str(v)
+        parsed[k] = v
+    return cls(**parsed)
+
+
+@dataclass
+class DatasetConfig:
+    """Configuration for building the compact panel dataset under `dataset/`."""
+
+    dataset_version: str = "1"
+    dataset_dir: str = "dataset"
+    offline_root: str = ""
+    pool_path: str = "LX_STK_POOL_BASIC/advanceWholeMarketNew.parquet"
+    ms_bars_per_day: int = 8
+
+    # Label horizon: close-to-close return from T+label_start to T+label_end
+    label_start: int = 1
+    label_end: int = 11
+
+    # Cross-sectional preprocessing for r_cs and y_label
+    winsorize_method: Literal["mad", "quantile"] = "mad"
+    mad_n: float = 3.0
+    quantile_limits: Tuple[float, float] = (0.01, 0.99)
+    neutralize_label: bool = True
+    min_stocks_per_day: int = 30
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def save_json(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+        return p
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "DatasetConfig":
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if "dataset" in raw and isinstance(raw["dataset"], dict):
+            raw = raw["dataset"]
+        return _from_dict(cls, raw)
+
+
+@dataclass
+class ModelConfig:
+    """Configuration for CMMModel."""
+
+    model_version: str = "1"
+    input_dim: int = 6
+    T: int = 20
+    hidden_size: int = 64
+    num_layers: int = 1
+    dropout: float = 0.0
+
+    # Ablation switches corresponding to README.md
+    gate_mode: GateMode = "last_step"
+    weight_act: WeightAct = "softmax"
+    use_abs_return: bool = False
+    learnable_lambda: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ModelConfig":
+        return _from_dict(cls, data)
+
+
+@dataclass
+class TrainConfig:
+    """Configuration for cached feature slicing, multi-seed training, and evaluation."""
+
+    dataset_dir: str = "dataset"
+    cache_dir: Optional[str] = None  # None -> `<dataset_dir>/cache`
+    freq: FreqType = "day"
+    output_dir: str = "outputs"
+    run_name: Optional[str] = None  # None -> auto `cmm-d{x}-t{y}_s{seed}_{YYYYMMDD_HHMMSS}`
+
+    # Dynamic window & time-decay hyperparameters (changeable without rebuilding dataset)
+    T: int = 20
+    L: Optional[int] = None      # None -> DEFAULT_SEQ_LEN[freq]
+    week_bar_days: int = 5
+    half_life: float = 10.0
+
+    # Feature missing-value handling & cross-sectional preprocessing (cached per freq)
+    feature_nan_tolerance: int = DEFAULT_FEATURE_NAN_TOLERANCE
+    winsorize_method: Literal["mad", "quantile"] = "mad"
+    mad_n: float = 3.0
+    quantile_limits: Tuple[float, float] = (0.01, 0.99)
+    min_stocks_per_day: int = 30
+    mmap: bool = True
+    num_workers: int = 0
+
+    # Time split ratios & purge gap (trading days) to avoid label overlap leakage
+    train_ratio: float = 0.6
+    val_ratio: float = 0.2
+    purge_days: int = 11
+
+    # Optimization
+    loss_type: LossType = "neg_ic"
+    mse_standardize_alpha: bool = False
+    epochs: int = 30
+    lr: float = 1e-3
+    weight_decay: float = 0.0
+    grad_clip: float = 0.0
+    batch_days: int = 4          # gradient accumulation across trading days
+    patience: int = 8
+    seed: int = DEFAULT_SEEDS[0]
+    seeds: Tuple[int, ...] = DEFAULT_SEEDS
+    jobs_per_gpu: int = 1
+    device: str = "auto"
+
+    def resolved_seq_len(self) -> int:
+        if self.L is not None:
+            return self.L
+        return DEFAULT_SEQ_LEN[self.freq]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "TrainConfig":
+        return _from_dict(cls, data)
+
+
+def load_model_experiment_config(path: str | Path) -> Tuple[ModelConfig, TrainConfig]:
+    """Load `model` and `train` configs from a unified JSON config file."""
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    model_raw = dict(raw["model"])
+    train_raw = dict(raw["train"])
+    if "model_version" in raw and "model_version" not in model_raw:
+        model_raw["model_version"] = raw["model_version"]
+    return ModelConfig.from_dict(model_raw), TrainConfig.from_dict(train_raw)
+
+
+def save_model_experiment_config(
+    path: str | Path,
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    dataset_version: Optional[str] = None,
+    run_dir: Optional[str | Path] = None,
+) -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload: Dict[str, Any] = {}
+    if run_dir is not None:
+        payload["run_dir"] = str(run_dir)
+    if dataset_version is not None:
+        payload["dataset_version"] = str(dataset_version)
+    payload["model_version"] = str(model_cfg.model_version)
+    payload["model"] = model_cfg.to_dict()
+    payload["train"] = train_cfg.to_dict()
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return p
