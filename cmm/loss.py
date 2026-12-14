@@ -20,11 +20,20 @@ def mse_loss(
     standardize_alpha: bool = False,
     eps: float = 1e-8,
 ) -> torch.Tensor:
-    """Cross-sectional MSE loss with optional z-score standardization of alpha."""
+    """Cross-sectional MSE loss.
+
+    By default (`standardize_alpha=False`), computes raw MSE between `alpha` and
+    the neutralized, cross-sectionally standardized label `y`, preserving scale
+    constraints on `alpha`. When `standardize_alpha=True`, both `alpha` and `y`
+    are z-score standardized on the same cross-section so MSE = 2 * (1 - IC),
+    equivalent to `neg_ic_loss`.
+    """
     a = alpha
+    t = y
     if standardize_alpha:
         a = (a - a.mean()) / torch.sqrt(torch.var(a, unbiased=False) + eps)
-    return torch.mean((a - y) ** 2)
+        t = (t - t.mean()) / torch.sqrt(torch.var(t, unbiased=False) + eps)
+    return torch.mean((a - t) ** 2)
 
 
 def compute_loss(

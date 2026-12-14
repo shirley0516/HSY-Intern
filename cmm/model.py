@@ -26,12 +26,17 @@ class CMMModel(nn.Module):
 
     Implements:
         hidden = GRU(x)
-        s_mom = Linear_1(hidden)
-        s_rev = Linear_2(hidden)
-        gate(t) = Sigmoid(Linear_3(hidden))
-        w(t) = gate(t) * sigma(s_mom * r(t) + lambda(t))
-               - (1 - gate(t)) * sigma(s_rev * r(t) + lambda(t))
+        s_mom = Linear_1(hidden_last)
+        s_rev = Linear_2(hidden_last)
+        gate(t) = Sigmoid(Linear_3(hidden_last))   # Linear_3 maps to T days
+        r_w(t) = |r(t)| if use_abs_return else r(t)
+        w(t) = gate(t) * softmax_t(s_mom * r_w(t) + lambda(t))
+               - (1 - gate(t)) * softmax_t(s_rev * r_w(t) + lambda(t))
         alpha = sum_{t=1}^T w(t) * r(t)
+
+    softmax is over the time axis, so each head is positive and sums to 1.
+    Therefore |w(t)| <= 1 and sum_t |w(t)| <= 2. A per-day absolute weight
+    near 0.21–0.34 on all T=20 days (sum near 4.8) is outside this bound.
     """
 
     def __init__(self, cfg: ModelConfig) -> None:
@@ -50,25 +55,12 @@ class CMMModel(nn.Module):
 
         self.linear_mom = nn.Linear(cfg.hidden_size, 1)
         self.linear_rev = nn.Linear(cfg.hidden_size, 1)
-
-        if cfg.gate_mode == "last_step":
-            self.linear_gate = nn.Linear(cfg.hidden_size, cfg.T)
-        elif cfg.gate_mode == "per_step":
-            self.linear_gate = nn.Linear(cfg.hidden_size, 1)
-        else:
-            raise ValueError(f"Unsupported gate_mode: {cfg.gate_mode}")
+        self.linear_gate = nn.Linear(cfg.hidden_size, cfg.T)
 
         if cfg.learnable_lambda:
             self.lambda_delta = nn.Parameter(torch.zeros(cfg.T))
         else:
             self.register_parameter("lambda_delta", None)
-
-    def _activate(self, logits: torch.Tensor) -> torch.Tensor:
-        if self.cfg.weight_act == "softmax":
-            return torch.softmax(logits, dim=-1)
-        if self.cfg.weight_act == "sigmoid":
-            return torch.sigmoid(logits)
-        raise ValueError(f"Unsupported weight_act: {self.cfg.weight_act}")
 
     def forward(
         self,
@@ -83,20 +75,12 @@ class CMMModel(nn.Module):
             r: (N, T) cross-sectionally standardized past T-day returns (NOT fed to GRU).
             lam: (T,) or (1, T) time half-life decay vector aligned with r.
         """
-        out, h_n = self.gru(x)           # out: (N, L, H), h_n: (num_layers, N, H)
+        _, h_n = self.gru(x)             # h_n: (num_layers, N, H)
         h_last = self.drop(h_n[-1])      # (N, H)
 
         s_mom = self.linear_mom(h_last)  # (N, 1)
         s_rev = self.linear_rev(h_last)  # (N, 1)
-
-        if self.cfg.gate_mode == "last_step":
-            gate = torch.sigmoid(self.linear_gate(h_last))  # (N, T)
-        else:  # per_step
-            if out.shape[1] != self.cfg.T:
-                raise ValueError(
-                    f"gate_mode='per_step' requires L == T ({self.cfg.T}), got L={out.shape[1]}"
-                )
-            gate = torch.sigmoid(self.linear_gate(self.drop(out))).squeeze(-1)  # (N, T)
+        gate = torch.sigmoid(self.linear_gate(h_last))  # (N, T)
 
         lam_vec = lam.reshape(1, -1).to(dtype=r.dtype, device=r.device)
         if self.lambda_delta is not None:
@@ -104,8 +88,8 @@ class CMMModel(nn.Module):
 
         r_for_weight = torch.abs(r) if self.cfg.use_abs_return else r
 
-        w_mom = self._activate(s_mom * r_for_weight + lam_vec)  # (N, T)
-        w_rev = self._activate(s_rev * r_for_weight + lam_vec)  # (N, T)
+        w_mom = torch.softmax(s_mom * r_for_weight + lam_vec, dim=-1)  # (N, T)
+        w_rev = torch.softmax(s_rev * r_for_weight + lam_vec, dim=-1)  # (N, T)
 
         w = gate * w_mom - (1.0 - gate) * w_rev                 # (N, T), |w| <= 1
         alpha = torch.sum(w * r, dim=-1)                        # (N,)

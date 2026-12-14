@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal, Optional, Tuple
+from typing import Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -197,7 +197,121 @@ def fill_and_filter_kline_window(
     return filled, keep
 
 
-def normalize_kline_window(kline: np.ndarray, eps: float = 1e-8) -> np.ndarray:
+def frozen_mad_stats(
+    values: Union[np.ndarray, Sequence[np.ndarray]],
+    n_mad: float = 7.0,
+) -> dict:
+    """Panel-level median, MAD, mean and std computed column-by-column.
+
+    MAD is the raw median absolute deviation from the median (without the 1.4826
+    normal-consistency factor), matching `研究方法与核心公式.md`. Mean and std are
+    computed after clipping to `median ± n_mad * MAD`.
+
+    Accepts either a single ndarray `(..., F)` or a sequence of chunk ndarrays
+    `(..., F)` to avoid allocating a monolithic float64 copy of the full panel.
+    """
+    if isinstance(values, np.ndarray):
+        chunks = [values]
+    else:
+        chunks = [np.asarray(c) for c in values]
+    if not chunks:
+        raise ValueError("冻结统计量输入为空")
+
+    n_features = int(chunks[0].shape[-1])
+    flat_chunks: list[np.ndarray] = []
+    finite_masks: list[np.ndarray] = []
+    total_finite = 0
+    for c in chunks:
+        if c.shape[-1] != n_features:
+            raise ValueError(f"chunk 特征维数不一致: 期望 {n_features}, 得到 {c.shape[-1]}")
+        flat = c.reshape(-1, n_features)
+        mask = np.isfinite(flat).all(axis=1)
+        n_ok = int(mask.sum())
+        if n_ok > 0:
+            flat_chunks.append(flat)
+            finite_masks.append(mask)
+            total_finite += n_ok
+
+    if total_finite < 3:
+        raise ValueError(f"冻结统计量至少需要 3 行有限样本，得到 {total_finite}")
+
+    # Use float32 working buffers for large panels (>1M rows) to cap peak RAM,
+    # while keeping exact float64 precision on small inputs and in mean/std accumulation.
+    work_dtype = np.float32 if total_finite > 1_000_000 else np.float64
+
+    median = np.empty(n_features, dtype=np.float64)
+    mad = np.empty(n_features, dtype=np.float64)
+    mean = np.empty(n_features, dtype=np.float64)
+    std = np.empty(n_features, dtype=np.float64)
+
+    for j in range(n_features):
+        col = np.empty(total_finite, dtype=work_dtype)
+        offset = 0
+        for flat, mask in zip(flat_chunks, finite_masks):
+            vals = flat[mask, j]
+            end = offset + len(vals)
+            col[offset:end] = vals
+            offset = end
+
+        med_j = float(np.median(col))
+        dev = np.abs(col - work_dtype(med_j))
+        mad_j = float(np.median(dev))
+        del dev
+
+        if mad_j > 1e-12:
+            lo_j = work_dtype(med_j - n_mad * mad_j)
+            hi_j = work_dtype(med_j + n_mad * mad_j)
+            np.clip(col, lo_j, hi_j, out=col)
+
+        mean_j = float(np.mean(col, dtype=np.float64))
+        std_j = float(np.std(col, dtype=np.float64))
+        del col
+
+        median[j] = med_j
+        mad[j] = mad_j
+        mean[j] = mean_j
+        std[j] = std_j if std_j >= 1e-8 else 1.0
+
+    return {
+        "median": median,
+        "mad": mad,
+        "mean": mean,
+        "std": std,
+        "n_mad": float(n_mad),
+    }
+
+
+def apply_frozen_mad(
+    values: np.ndarray,
+    stats: dict,
+    fill_value: Optional[float] = None,
+) -> np.ndarray:
+    """Clip and z-score with frozen panel stats.
+
+    When `fill_value` is None (default), non-finite entries remain NaN so downstream
+    finite checks catch corrupt inputs instead of silently zero-filling them.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    fin = np.isfinite(arr)
+    median = np.asarray(stats["median"], dtype=np.float64)
+    mad = np.asarray(stats["mad"], dtype=np.float64)
+    n_mad = float(stats["n_mad"])
+    lo = np.where(mad > 1e-12, median - n_mad * mad, -np.inf)
+    hi = np.where(mad > 1e-12, median + n_mad * mad, np.inf)
+    clipped = np.clip(arr, lo, hi)
+    out = (clipped - np.asarray(stats["mean"], dtype=np.float64)) / np.asarray(
+        stats["std"], dtype=np.float64
+    )
+    fill_scalar = np.nan if fill_value is None else float(fill_value)
+    out = np.where(fin & np.isfinite(out), out, fill_scalar)
+    return out.astype(np.float32)
+
+
+def normalize_kline_window(
+    kline: np.ndarray,
+    eps: float = 1e-8,
+    log_turnover: bool = True,
+) -> np.ndarray:
     """Vectorized OHLC + VWAP price normalization within each stock's window.
 
     Args:
@@ -221,10 +335,12 @@ def normalize_kline_window(kline: np.ndarray, eps: float = 1e-8) -> np.ndarray:
     safe_ref = np.where(has_ref, ref, 1.0)[:, None, None]
     out[:, :, :5] = np.where(has_ref[:, None, None], price / safe_ref - 1.0, np.nan)
 
-    # Turnover (index 5): log1p on non-negative values
     turnover = out[:, :, 5]
     valid_to = np.isfinite(turnover) & (turnover >= 0.0)
-    out[:, :, 5] = np.where(valid_to, np.log1p(np.where(valid_to, turnover, 0.0)), np.nan)
+    if log_turnover:
+        out[:, :, 5] = np.where(valid_to, np.log1p(np.where(valid_to, turnover, 0.0)), np.nan)
+    else:
+        out[:, :, 5] = np.where(valid_to, turnover, np.nan)
     return out
 
 

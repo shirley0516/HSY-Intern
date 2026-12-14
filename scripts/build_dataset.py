@@ -11,7 +11,14 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from datetime import date
+from pathlib import Path
+
+# 直接 `python scripts/build_dataset.py` 时，sys.path[0] 是 scripts/，包在上一级。
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from cmm.build_dataset import build_panel
 
@@ -38,6 +45,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="现成票池 parquet（相对路径挂在 offline-root 下），默认 LX_STK_POOL_BASIC/advanceWholeMarketNew.parquet",
     )
+    p.add_argument(
+        "--skip-minutes",
+        action="store_true",
+        help="不聚合 1 分钟线。只生成 day/week 需要的日线面板，ms_valid 全为 False",
+    )
     return p.parse_args()
 
 
@@ -54,6 +66,7 @@ def main() -> None:
         label_end=args.label_end,
         neutralize_label=False if args.no_neutralize else None,
         pool_path=args.pool,
+        skip_minutes=args.skip_minutes,
     )
 
 

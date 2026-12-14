@@ -21,7 +21,7 @@ gate(t) &= Sigmoid(Linear_3(hidden))
 \end{aligned}
 \]
 
-其中 \(s_{mom}\)、\(s_{rev}\) 为标量，在过去 \(T\) 个交易日内共享；\(gate(t)\in(0,1)\) 为逐日门控概率。当 `hidden` 取 GRU 末步隐藏状态时，\(Linear_3\) 输出维度为 \(T\)；若输入按日对齐且长度等于 \(T\)，也可由各时间步隐藏状态分别映射得到 \(gate(t)\)。
+其中 \(s_{mom}\)、\(s_{rev}\) 为标量，在过去 \(T\) 个交易日内共享。\(gate(t)\) 由 GRU 最后一步隐藏状态经线性层映射到 \(T\) 维，再逐维做 sigmoid。
 
 历史每日权重：
 
@@ -32,7 +32,7 @@ w(t)=&\ gate(t)\cdot\sigma(s_{mom}\cdot r(t)+\lambda(t))\\
 \end{aligned}
 \]
 
-\(\sigma\) 为 softmax，输入是 \(s\cdot r(t)+\lambda(t)\)。
+\(\sigma\) 是时间维 softmax，输入是 \(s\cdot r(t)+\lambda(t)\)。动量头和反转头各自为正且在 \(T\) 天上和为 1，因此 \(|w(t)|\le 1\)，并且 \(\sum_{t=1}^{T}|w(t)|\le 2\)。
 
 \(\lambda(t)\) 是时间半衰系数，\(t\) 越大 \(\lambda(t)\) 越大。
 
@@ -56,31 +56,34 @@ w(t)=&\ gate(t)\cdot\sigma(s_{mom}\cdot r(t)+\lambda(t))\\
 python scripts/build_dataset.py --offline-root /path/to/offline_root --config configs/dataset_d1.json
 ```
 
+只建日频和周频时可以不聚合 1 分钟年包，此时仍会写出全 `False` 的 `ms_valid.npy`。
+
 ### 面板落盘文件（`dataset/`）
 
 | 文件 | shape / dtype | 内容 |
 |---|---|---|
 | `daily.npy` | `(D, S, 6)` `float32` | 后复权日 K 线 `[high, open, low, close, vwap, turnover]`；仅 `tradeStatus == 1` 写入，停牌/未开市位置为 `NaN` |
 | `daily_vol.npy` | `(D, S)` `float32` | 后复权成交量 `volumeA`（`tradeStatus == 1`），用于滚动周 K 线加权计算 `vwap` |
-| `bar30m.npy` | `(D, 8, S, 6)` `float32` | 由 1 分钟年包聚合的后复权半小时 K 线（`930..1000`、`1001..1030`、...、`1101..1130`、`1300..1330`、...、`1431..1500`），换手按半小时成交量占日实际成交量 `volumeN` 的比例分摊 |
-| `ms_valid.npy` | `(D,)` `bool` | 当天是否有有效半小时 K 线（1 分钟年包覆盖区间内为 `True`，避免训练 `ms` 时读到全零窗口） |
+| `bar30m.npy` | `(D, 8, S, 6)` `float32` | 由 1 分钟年包聚合的后复权半小时 K 线（`930..1000`、`1001..1030`、...、`1101..1130`、`1300..1330`、...、`1431..1500`），换手按半小时成交量占日实际成交量 `volumeN` 的比例分摊（不聚合分钟数据时不生成） |
+| `ms_valid.npy` | `(D,)` `bool` | 当天是否有有效半小时 K 线（1 分钟年包覆盖区间内为 `True`，不聚合分钟数据时全为 `False`） |
 | `r_cs.npy` | `(D, S)` `float32` | 当日收盘收益率 `closeA / preCloseA - 1`（仅开市股参与统计），全市场截面 MAD 去极值 + 标准化，非开市/缺失填 `0` |
-| `y_label.npy` | `(D, S)` `float32` | 未来 `T+label_start` 至 `T+label_end`（默认 `T+1..T+11`）复权收盘收益率；对在池且开市股票做 MAD 去极值、申万一级行业 + 对数流通市值 OLS 中性化，再截面标准化 |
+| `y_label.npy` | `(D, S)` `float32` | 未来第 1 至第 11 个交易日的复权收盘收益率；对在池且开市股票做 MAD 去极值、申万一级行业 + 对数流通市值 OLS 中性化，再截面标准化 |
 | `valid_mask.npy` | `(D, S)` `bool` | 当日有效样本掩码（在现成票池中值为 1、当日开市、未来标签及中性化字段完整） |
 | `meta.json` / `config.json` | JSON | 日期轴、股票轴、特征名与构建配置 |
 
-### 特征缺失处理与按频率缓存（`CMMPanelDataset`）
+### 特征缺失处理、预处理与按频率缓存（`CMMPanelDataset`）
 
 \(T\) 为收益率权重窗口交易日数（默认 `20`），\(L\) 为 GRU 输入 K 线根数（默认 `day=20`、`week=20`（每根聚合 5 个交易日）、`ms=40`（5 个交易日 × 8 根半小时线）），\(F=6\)。
 
 对 GRU 输入窗口 `x`（在按频率聚合之后、价格归一化之前）按每只股票执行缺失处理：
 - **最老一根（索引 `0`）任一特征缺失**：直接丢弃该股票当天样本，禁止用后面的值回填。
-- **其后连续缺失段长度 \(\le\) `feature_nan_tolerance`**：六列一起从最近一根完整 bar 前向填充。
-- **任意一段连续缺失长度 \(>\) `feature_nan_tolerance`**：直接丢弃该股票当天样本；`x`、`r`、`y` 同步过滤。
-- **填充后的预处理**：对 5 个价格列除以窗口末有效收盘价减 1、对换手率取 `log1p`，再按截面依次做去极值（MAD/分位数）与 z-score 标准化；**标准化之后不再将 `x` 中的 `NaN` 填 0**（若出现非有限值直接报错）。
-- **`feature_nan_tolerance` 配置项（默认 `2`）**：该值**变大**时会允许更长的连续缺失段做前向填充（多填、保留更多样本，但也引入更多连续重复的滞后 K 线）；**变小**时会更严格地丢弃含缺失段的股票样本（设为 `0` 时窗口内任意一根缺失都会丢弃）。
+- **其后连续缺失段长度不超过容忍根数（默认 2）**：六列一起从最近一根完整 bar 前向填充。
+- **任意一段连续缺失长于这个容忍**：直接丢弃该股票当天样本；`x`、`r`、`y` 同步过滤。容忍变大时保留更多样本，也会填进更多重复的滞后 K 线；设为 0 时，窗口里任一根本缺失都会丢掉该股票。
+- **归一化与去极值标准化**：5 个价格列除以窗口末有效收盘价再减 1，换手率默认先取对数；归一化后若个别股票出现非有限值（如异常收盘价或负换手）仅丢弃该股票样本。标准化有两种，都保留缺失、不填 0；若标准化后仍有非有限值，当天的特征缓存会报错停掉：
+  - **2016 年前冻结**（`configs/model_t1.json` 的日频、周频默认）：只用 2016 年 1 月 1 日之前的样本，按列估计中位数、原始 MAD（默认 7 倍，MAD 过小的列不截断）以及截断后的均值和标准差，之后整张面板共用。这样保留跨市场环境的纵向幅度，又不会用到 2016 年之后的样本。统计量写在缓存目录的 `frozen_stats.npz`。半小时线从 2016 年才有，训练这个频率时改为当日截面标准化，或把冻结截止日期移到已有样本之后。
+  - **当日截面**（不读 JSON 时的默认）：每个交易日单独做 MAD 或分位数去极值，再做 z-score。
 
-上述缺失过滤、归一化与截面标准化完成后，由 `ensure_feature_cache` 按频率将 `x` 按天拼接缓存至 `dataset/cache/{cache_key}/`（`x.bin` 原始 `float32` 拼接数组 + `stock_idx.npy` + `day_offsets.npy` 前缀和偏移 + `meta.json`，通过 `np.memmap` 只读映射，支持 `--cache-dir` 改存路径，并加文件锁防多进程并发重复构建）。缓存键由 `freq`、`L`、`week_bar_days`、`feature_nan_tolerance`、去极值参数（`winsorize_method`、`mad_n`、`quantile_limits`）和 `dataset_version`（连同面板规模与日期范围）唯一确定。六个 seed 和所有 epoch 直接共享读取同一份缓存，不重复计算；`r`、`y` 仍按缓存中的 `stock_idx` 从 `r_cs.npy`、`y_label.npy` 实时切片。
+上述处理按频率把 `x` 按天拼进 `dataset/cache/{cache_key}/`（`x.bin`、`stock_idx.npy`、`day_offsets.npy`、`meta.json`；冻结统计量另有 `frozen_stats.npz`）。读取用内存映射，缓存目录可以改到别处，写入带文件锁。缓存目录名由频率、K 线根数、周线每根包含的交易日数、连续缺失容忍、预处理方式及其参数，以及数据版本（含面板规模和日期范围）决定。多个 seed 和所有 epoch 读同一份缓存；`r`、`y` 仍按缓存里的股票行号从 `r_cs.npy`、`y_label.npy` 实时切片。
 
 | 字段 | shape | 内容 |
 |---|---|---|
@@ -92,21 +95,34 @@ python scripts/build_dataset.py --offline-root /path/to/offline_root --config co
 
 ## 训练与评估
 
+### 1. 单次时间切分训练（`scripts/run_train.py`）
+
 ```bash
+# 日频 / 周频
 python scripts/run_train.py --config configs/model_t1.json --freq day
-python scripts/run_train.py --config configs/model_t1.json --freq all
-python scripts/run_train.py --config configs/model_t1.json --freq day --jobs-per-gpu 2
+python scripts/run_train.py --config configs/model_t1.json --freq week
+
+# 半小时频。分钟数据从 2016 年起，特征要改成当日截面标准化
+python scripts/run_train.py --config configs/model_t1.json --freq ms
 ```
 
-- **切分与优化**：按交易日顺序切分 train / val / test，相邻切分边界保留 `purge_days`（默认 `11`）个交易日隔离期以防多日标签重叠泄露；按交易日截面组样本并以 `batch_days` 做梯度累积。`configs/model_t1.json` 中 `weight_decay` 和 `grad_clip` 默认均为 `0.0`（保留配置与 `--weight-decay` / `--grad-clip` 开关）。
-- **六种子完整训练与集成**：默认完整训练六个 seed（`3407, 0, 42, 1, 2, 1234`），每个 seed 保留独立目录及 checkpoint 与测试因子供单独回测（集成完成后禁止删除单 seed 目录）；集成阶段按 `tradeDate + secID` 对六个 seed 的测试集 `alpha` 等权平均写入 `_ens` 目录，不平均模型参数。
-- **多卡调度（不使用 DataParallel）**：4 卡 CUDA 服务器上默认 `jobs_per_gpu=1`（同一时刻每卡 1 个进程，六个种子按 `i % 4` 绑卡分 4+2 两批跑）；将 `jobs_per_gpu` 设为 `2` 时六个进程同时运行（按 `i % 4` 绑卡）；无 CUDA 环境自动串行执行。
+### 2. 按年滚动训练（`scripts/run_rolling.py`）
+
+```bash
+# 11 年滚动窗口（前 10 年训练 / 第 11 年验证 / 次年样本外），支持安全断点续跑与多卡并发
+python scripts/run_rolling.py --config configs/model_t1.json --freq day --years 2017:2026 --seeds 3407 0 42
+```
+
+- **`configs/model_t1.json`**：日频和周频用 2016 年前冻结的特征统计量，换手率取对数，损失是负 IC，收益带符号，时间半衰不参与学习。优化按每个交易日更新一次，学习率 0.001 且不衰减，梯度按元素裁到 3，权重衰减为 0，最多 30 轮，验证集 RankIC 连续 8 轮没有提高就停。权重是时间维 softmax，门控来自 GRU 最后一步。不读这份配置时，特征按当日截面标准化，避免半小时数据或从 2016 年才有的序列误用 2016 年 1 月 1 日这个截止日期。
+- **切分与隔离期**：单次训练按交易日顺序切成训练、验证、测试（6:2:2）；按年滚动则是 10 年训练、1 年验证、下一年测试。相邻两段之间空出 11 个交易日，避免多日标签重叠。滚动还会检查冻结统计量的截止日期不晚于验证段起点；目录里已有结果和当前配置不一致时，需明确要求覆盖才会重训。
+- **多种子完整训练与集成**：默认六个 seed（`3407, 0, 42, 1, 2, 1234`）。每个 seed 保留自己的目录、checkpoint 和测试因子。集成只按交易日和股票对测试集因子等权平均，不平均模型参数。
+- **多卡调度（不使用 DataParallel）**：有 CUDA 时按卡分进程，默认每张卡同时 1 个进程；每卡 2 个进程时，6 个 seed 可以一次跑完。没有 CUDA 时串行。
 - **输出目录与产物**：
   - 单 seed：`outputs/{freq}/cmm-d{x}-t{y}_s{seed}_{YYYYMMDD_HHMMSS}/`（含 `cmm-d{x}-t{y}.pt`、`config.json`、`train.log`、`metrics.json`、`test_factors.parquet`）
   - 集成：`outputs/{freq}/cmm-d{x}-t{y}_ens_{YYYYMMDD_HHMMSS}/`（含 `config.json`、`ensemble.log`、`metrics.json`、`test_factors.parquet`）
-  - 每个目录的 `config.json` 顶层记录实际目录 `run_dir`，不将该目录名写回 `train.run_name`。
-- 模型默认严格采用上文定义（`gate_mode="last_step"`、`weight_act="softmax"`、`use_abs_return=False`、`learnable_lambda=False`、`loss_type="neg_ic"`），同时通过配置项支持消融对比（`per_step`、`sigmoid`、`|r(t)|`、可学习 \(\lambda\)、`mse`）。
-- `cmm/metrics.py` 仅计算训练/验证阶段的截面指标（IC、ICIR、RankIC、RankICIR、胜率及按 lag 统计的权重均值）；完整因子回测交由现成回测框架 `other/backtest`。
+  - 按年滚动：`outputs_rolling/{freq}/`（含 `rolling_config.json`、`y{year}_s{seed}/`、`y{year}_ens.parquet`、`rolling_factors.parquet`）
+  - 配置文件记下实际输出目录和实际切分区间，不把目录名写回实验名。
+- 训练和验证只计算截面指标：IC、ICIR、RankIC、RankICIR、胜率，以及按滞后期统计的权重均值。组合回测不在本仓库内。
 
 ## 参考文献
 
@@ -115,16 +131,3 @@ python scripts/run_train.py --config configs/model_t1.json --freq day --jobs-per
 【2】陶文启. (2026). 基于 CMM 网络的动量因子挖掘模型. 华源证券金融工程与 FOF 团队路演材料. 2026-10-28.
 
 【3】杨怡玲、陶文启. (2026). CMM：融合动量与反转的 alpha 因子挖掘模型——量化选股系列之三. 华源证券金工深度报告. 2026-11-10.
-
-## 关键问题（待实验验证 / 尚未实现）
-
-原报告多处实现细节未披露或前后存在差异，当前代码已落定基础工程口径（后复权去量纲、现成票池、滚动 5 日周 K、申万一级 + 流通市值中性化、`purge_days=11` 隔离期、窗口缺失过滤与按频率缓存、六 seed 等权集成），以下问题仍需在服务器上用实盘数据消融或按需补齐：
-
-1. **时序长度 \(L\)、特征提取与 `gate(t)` 形式**：\(T=20\) 时三个频率的默认 \(L\)（`day=20`、`week=20`、`ms=40`）和 `gate_mode`（`last_step` vs `per_step`）均需验证集确定；另外原文在多频量价框架中提到 `week`、`ms` 可先经 ResNet 提取特征向量，当前实现为直接将 6 维 K 线输入 GRU，尚未实现 ResNet 前端。
-2. **\(\lambda(t)\) 的具体形式**：默认 \(\lambda(t)=\ln 2\cdot(t-1)/H\)（\(H=10\)），已提供 `--half-life` 与 `--learnable-lambda` 开关，具体半衰期或可学习效果待实验对比。
-3. **激活函数 \(\sigma\) 与权重尺度**：公式定义为 `softmax`，但报告图 7 中 20 日权重绝对值均值在 0.21–0.34（总和约 4.8，高于时间维 `softmax` 上界 2）。已提供 `--weight-act softmax|sigmoid` 开关，需实测对比。
-4. **损失函数口径**：默认按定义使用 `-IC`，已提供 `--loss-type neg_ic|mse` 与 `--mse-standardize-alpha` 开关，可对比深度报告正文的 MSE 口径。
-5. **权重输入 \(r(t)\) vs \(|r(t)|\)**：公式写作 \(s\cdot r(t)+\lambda(t)\)，但正文解释强调收益率绝对值越大信息越丰富。已提供 `--use-abs-return` 开关，需实测对比带符号与取绝对值的效果。
-6. **标签窗口与中性化范围**：当前默认 `T+1..T+11` 收盘收益、申万一级行业 + 对数流通市值 OLS 中性化；训练标签窗口是否取 5 日/10 日，以及是否扩展到 10 类风格因子中性化，仍待实验验证。
-7. **滚动训练与网络超参数**：当前已实现六 seed 独立训练与测试集 alpha 等权集成，但时间划分仍为单次切分（`train/val/test`）；样本外长周期评估通常需要按时间滚动重训（rolling walk-forward）并在验证集上调优 GRU 层数/隐藏维数/Dropout、`feature_nan_tolerance` 等超参数。
-8. **离线库覆盖区间差异**：当前离线库日线与票池起于 2006/2007、止于 20261209，而 1 分钟年包仅覆盖 2016–2026、申万行业表止于 20261117；跨频率对比 `week`/`day`/`ms` 时需注意 `ms` 样本起点更晚（2016 起），需在同测试区间内比较。

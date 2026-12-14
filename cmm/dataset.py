@@ -17,9 +17,12 @@ from cmm.config import (
     DEFAULT_SEQ_LEN,
     DatasetConfig,
     FreqType,
+    XPreprocess,
 )
 from cmm.preprocess import (
+    apply_frozen_mad,
     fill_and_filter_kline_window,
+    frozen_mad_stats,
     make_time_decay,
     normalize_kline_window,
     preprocess_cross_section_matrix,
@@ -62,40 +65,63 @@ def feature_cache_spec(
     winsorize_method: Literal["mad", "quantile"] = "mad",
     mad_n: float = 3.0,
     quantile_limits: Tuple[float, float] = (0.01, 0.99),
+    x_preprocess: XPreprocess = "cross_section",
+    log_turnover: Optional[bool] = None,
+    frozen_end: str = "20160101",
+    frozen_mad_n: float = 7.0,
 ) -> Dict[str, Any]:
     """Build canonical cache spec distinguishing all feature-defining parameters."""
     if feature_nan_tolerance < 0:
         raise ValueError(f"feature_nan_tolerance 必须 >= 0，得到 {feature_nan_tolerance}")
+    if x_preprocess not in ("cross_section", "frozen_2016"):
+        raise ValueError(f"Unsupported x_preprocess: {x_preprocess}")
+    if frozen_mad_n <= 0:
+        raise ValueError(f"frozen_mad_n 必须 > 0，得到 {frozen_mad_n}")
     meta = load_panel_meta(dataset_dir)
     dates = list(meta["dates"])
     seq_len = DEFAULT_SEQ_LEN[freq] if L is None else int(L)
     if seq_len <= 0:
         raise ValueError(f"窗口长度 L 必须 > 0，得到 {seq_len}")
-    return {
+    eff_log_turnover = True if log_turnover is None else bool(log_turnover)
+    spec: Dict[str, Any] = {
         "cache_format": _CACHE_FORMAT_VERSION,
         "dataset_version": read_dataset_version(dataset_dir),
         "freq": str(freq),
         "L": seq_len,
         "week_bar_days": int(week_bar_days),
         "feature_nan_tolerance": int(feature_nan_tolerance),
-        "winsorize_method": str(winsorize_method),
-        "mad_n": float(mad_n),
-        "quantile_limits": [float(quantile_limits[0]), float(quantile_limits[1])],
         "n_dates": int(meta["n_dates"]),
         "n_stocks": int(meta["n_stocks"]),
         "first_date": str(dates[0]),
         "last_date": str(dates[-1]),
     }
+    if x_preprocess == "frozen_2016":
+        spec["x_preprocess"] = "frozen_2016"
+        spec["log_turnover"] = eff_log_turnover
+        spec["frozen_end"] = str(frozen_end)
+        spec["frozen_mad_n"] = float(frozen_mad_n)
+    else:
+        spec["winsorize_method"] = str(winsorize_method)
+        spec["mad_n"] = float(mad_n)
+        spec["quantile_limits"] = [float(quantile_limits[0]), float(quantile_limits[1])]
+        if not eff_log_turnover:
+            spec["log_turnover"] = False
+    return spec
 
 
 def feature_cache_key(spec: Dict[str, Any]) -> str:
     """Return deterministic, human-readable + SHA-256 cache directory name."""
     encoded = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()[:16]
+    method_tag = (
+        "frozen"
+        if spec.get("x_preprocess") == "frozen_2016"
+        else str(spec["winsorize_method"])
+    )
     return (
         f"{spec['freq']}_d{spec['dataset_version']}_L{spec['L']}"
         f"_w{spec['week_bar_days']}_tol{spec['feature_nan_tolerance']}"
-        f"_{spec['winsorize_method']}_{digest}"
+        f"_{method_tag}_{digest}"
     )
 
 
@@ -175,7 +201,9 @@ def _slice_rolling_week_x(
 
 def _cache_is_ready(target_dir: Path, expected_spec: Dict[str, Any]) -> bool:
     meta_path = target_dir / "meta.json"
-    required = ("x.bin", "stock_idx.npy", "day_offsets.npy")
+    required = ["x.bin", "stock_idx.npy", "day_offsets.npy"]
+    if expected_spec.get("x_preprocess") == "frozen_2016":
+        required.append("frozen_stats.npz")
     if not meta_path.is_file() or not all((target_dir / name).is_file() for name in required):
         return False
     with open(meta_path, "r", encoding="utf-8") as f:
@@ -198,6 +226,10 @@ def _build_feature_cache(
     winsorize_method: Literal["mad", "quantile"],
     mad_n: float,
     quantile_limits: Tuple[float, float],
+    x_preprocess: XPreprocess = "cross_section",
+    log_turnover: Optional[bool] = None,
+    frozen_end: str = "20160101",
+    frozen_mad_n: float = 7.0,
 ) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     meta = load_panel_meta(base)
@@ -222,12 +254,109 @@ def _build_feature_cache(
         daily_vol = np.load(base / "daily_vol.npy", mmap_mode="r")
         x_start = seq_len * week_bar_days - 1
     elif freq == "ms":
-        bar30m = np.load(base / "bar30m.npy", mmap_mode="r")
-        ms_valid = np.load(base / "ms_valid.npy")
+        bar30m_path = base / "bar30m.npy"
+        ms_valid_path = base / "ms_valid.npy"
+        if not bar30m_path.is_file() or not ms_valid_path.is_file():
+            raise FileNotFoundError(
+                f"缺少 freq='ms' 所需的半小时线面板 ({bar30m_path.name} / {ms_valid_path.name})，"
+                "构建 dataset 时可能启用了 --skip-minutes，请重新构建完整面板后再训练 ms"
+            )
+        bar30m = np.load(bar30m_path, mmap_mode="r")
+        ms_valid = np.load(ms_valid_path)
         days_needed = (seq_len + bars_per_day - 1) // bars_per_day
         x_start = days_needed - 1
     else:
         raise ValueError(f"Unsupported freq: {freq}")
+
+    eff_log_turnover = True if log_turnover is None else bool(log_turnover)
+
+    def _prepare(t: int) -> Optional[Dict[str, Any]]:
+        if t < x_start:
+            return None
+        if ms_valid is not None and not bool(ms_valid[t - days_needed + 1 : t + 1].all()):
+            return None
+        stock_idx = np.flatnonzero(valid_mask[t])
+        n_cand = len(stock_idx)
+        if n_cand < 2:
+            return None
+        if freq == "day":
+            assert daily is not None
+            x_raw = np.asarray(
+                daily[t - seq_len + 1 : t + 1, stock_idx, :], dtype=np.float64
+            ).transpose(1, 0, 2)
+        elif freq == "week":
+            assert daily is not None and daily_vol is not None
+            x_raw = _slice_rolling_week_x(
+                daily=daily,
+                daily_vol=daily_vol,
+                day_idx=t,
+                stock_idx=stock_idx,
+                n_bars=seq_len,
+                bar_days=week_bar_days,
+            )
+        else:
+            assert bar30m is not None
+            sub = np.asarray(
+                bar30m[t - days_needed + 1 : t + 1, :, stock_idx, :],
+                dtype=np.float64,
+            )
+            x_raw = sub.transpose(2, 0, 1, 3).reshape(n_cand, -1, n_features)[:, -seq_len:, :]
+        x_filled, keep = fill_and_filter_kline_window(
+            x_raw, feature_nan_tolerance=feature_nan_tolerance
+        )
+        kept_idx = stock_idx[keep]
+        dropped = n_cand - len(kept_idx)
+        if len(kept_idx) < 2:
+            return {"n_cand": n_cand, "dropped": dropped, "kept_idx": None, "x_norm": None}
+        x_norm = normalize_kline_window(x_filled, log_turnover=eff_log_turnover)
+        norm_ok = np.isfinite(x_norm).all(axis=(1, 2))
+        if not bool(norm_ok.all()):
+            dropped += int((~norm_ok).sum())
+            kept_idx = kept_idx[norm_ok]
+            x_norm = x_norm[norm_ok]
+            if len(kept_idx) < 2:
+                return {"n_cand": n_cand, "dropped": dropped, "kept_idx": None, "x_norm": None}
+        return {"n_cand": n_cand, "dropped": dropped, "kept_idx": kept_idx, "x_norm": x_norm}
+
+    frozen_stats: Optional[dict] = None
+    if x_preprocess == "frozen_2016":
+        chunks: List[np.ndarray] = []
+        print(
+            f"估计 {frozen_end} 前冻结统计量: freq={freq}, log_turnover={eff_log_turnover}, n_mad={frozen_mad_n}",
+            flush=True,
+        )
+        for t, date in enumerate(dates):
+            if str(date) >= str(frozen_end):
+                break
+            if t and t % 400 == 0:
+                print(f"  冻结统计量扫描到 {date}", flush=True)
+            prepared = _prepare(t)
+            if prepared is None or prepared["x_norm"] is None:
+                continue
+            chunks.append(
+                np.ascontiguousarray(prepared["x_norm"].reshape(-1, n_features), dtype=np.float32)
+            )
+        if not chunks:
+            raise ValueError(
+                f"在 frozen_end={frozen_end!r} 之前没有足够的 freq={freq!r} K 线窗口来估计冻结统计量"
+                f"（例如 ms 仅覆盖 2016 年起的数据，请调整 frozen_end 或改用 x_preprocess='cross_section'）"
+            )
+        frozen_stats = frozen_mad_stats(chunks, n_mad=frozen_mad_n)
+        del chunks
+        stats_path = target_dir / "frozen_stats.npz"
+        stats_tmp = target_dir / f"frozen_stats.npz.tmp.{os.getpid()}"
+        with open(stats_tmp, "wb") as fs:
+            np.savez(
+                fs,
+                median=frozen_stats["median"],
+                mad=frozen_stats["mad"],
+                mean=frozen_stats["mean"],
+                std=frozen_stats["std"],
+                n_mad=np.float64(frozen_stats["n_mad"]),
+                frozen_end=np.asarray(str(frozen_end)),
+            )
+            fs.flush()
+        os.replace(stats_tmp, stats_path)
 
     x_path = target_dir / "x.bin"
     x_tmp = target_dir / f"x.bin.tmp.{os.getpid()}"
@@ -243,65 +372,30 @@ def _build_feature_cache(
         with open(x_tmp, "wb") as fx:
             for t in range(D):
                 day_offsets[t] = total_rows
-                if t < x_start:
+                prepared = _prepare(t)
+                if prepared is None:
                     continue
-                if ms_valid is not None and not bool(
-                    ms_valid[t - days_needed + 1 : t + 1].all()
-                ):
+                total_candidates += int(prepared["n_cand"])
+                dropped_samples += int(prepared["dropped"])
+                if prepared["x_norm"] is None:
                     continue
-
-                stock_idx = np.flatnonzero(valid_mask[t])
-                n_cand = len(stock_idx)
-                if n_cand < 2:
-                    continue
-                total_candidates += n_cand
-
-                if freq == "day":
-                    assert daily is not None
-                    x_raw = np.asarray(
-                        daily[t - seq_len + 1 : t + 1, stock_idx, :], dtype=np.float64
-                    ).transpose(1, 0, 2)
-                elif freq == "week":
-                    assert daily is not None and daily_vol is not None
-                    x_raw = _slice_rolling_week_x(
-                        daily=daily,
-                        daily_vol=daily_vol,
-                        day_idx=t,
-                        stock_idx=stock_idx,
-                        n_bars=seq_len,
-                        bar_days=week_bar_days,
+                if x_preprocess == "frozen_2016":
+                    assert frozen_stats is not None
+                    x_cs = apply_frozen_mad(prepared["x_norm"], frozen_stats, fill_value=None)
+                else:
+                    x_cs = preprocess_cross_section_matrix(
+                        prepared["x_norm"],
+                        method=winsorize_method,
+                        mad_n=mad_n,
+                        quantile_limits=quantile_limits,
+                        fill_value=None,
                     )
-                else:  # ms
-                    assert bar30m is not None
-                    sub = np.asarray(
-                        bar30m[t - days_needed + 1 : t + 1, :, stock_idx, :],
-                        dtype=np.float64,
-                    )
-                    x_raw = sub.transpose(2, 0, 1, 3).reshape(n_cand, -1, n_features)[
-                        :, -seq_len:, :
-                    ]
-
-                x_filled, keep = fill_and_filter_kline_window(
-                    x_raw, feature_nan_tolerance=feature_nan_tolerance
-                )
-                kept_idx = stock_idx[keep]
-                dropped_samples += n_cand - len(kept_idx)
-                if len(kept_idx) < 2:
-                    continue
-
-                x_norm = normalize_kline_window(x_filled)
-                x_cs = preprocess_cross_section_matrix(
-                    x_norm,
-                    method=winsorize_method,
-                    mad_n=mad_n,
-                    quantile_limits=quantile_limits,
-                    fill_value=None,
-                )
                 if not np.isfinite(x_cs).all():
                     raise ValueError(
                         f"标准化后 x 仍存在非有限值: freq={freq}, day={dates[t]}"
                     )
 
+                kept_idx = prepared["kept_idx"]
                 fx.write(np.ascontiguousarray(x_cs, dtype=_X_DTYPE).tobytes(order="C"))
                 stock_idx_chunks.append(kept_idx.astype(np.int32))
                 total_rows += len(kept_idx)
@@ -349,6 +443,10 @@ def ensure_feature_cache(
     winsorize_method: Literal["mad", "quantile"] = "mad",
     mad_n: float = 3.0,
     quantile_limits: Tuple[float, float] = (0.01, 0.99),
+    x_preprocess: XPreprocess = "cross_section",
+    log_turnover: Optional[bool] = None,
+    frozen_end: str = "20160101",
+    frozen_mad_n: float = 7.0,
     cache_dir: Optional[str | Path] = None,
 ) -> Path:
     """构建（仅一次）或复用按频率缓存的预处理特征 `x`（唯一建缓存入口）。
@@ -357,7 +455,7 @@ def ensure_feature_cache(
       1) 按频率切片 / 聚合 K 线
       2) 按股缺失过滤与六列前向填充（`feature_nan_tolerance`）
       3) 窗口内价格归一化（`normalize_kline_window`）
-      4) 截面去极值 + z-score 标准化（不填 0）
+      4) 截面去极值 + z-score 标准化（`cross_section`）或冻结面板统计量（`frozen_2016`），均不静默填 0
 
     按天拼接落盘至 `<cache_root>/<cache_key>/`（带文件锁避免并发冷缓存重复计算）：
       - `x.bin`           : 原始 `float32` 流式拼接数组，shape 记在 `meta.json`，读取用 `np.memmap`
@@ -375,6 +473,10 @@ def ensure_feature_cache(
         winsorize_method=winsorize_method,
         mad_n=mad_n,
         quantile_limits=quantile_limits,
+        x_preprocess=x_preprocess,
+        log_turnover=log_turnover,
+        frozen_end=frozen_end,
+        frozen_mad_n=frozen_mad_n,
     )
     key = feature_cache_key(spec)
     cache_root = Path(cache_dir) if cache_dir is not None else base / "cache"
@@ -399,6 +501,10 @@ def ensure_feature_cache(
                 winsorize_method=winsorize_method,
                 mad_n=mad_n,
                 quantile_limits=quantile_limits,
+                x_preprocess=x_preprocess,
+                log_turnover=log_turnover,
+                frozen_end=frozen_end,
+                frozen_mad_n=frozen_mad_n,
             )
     return target_dir
 

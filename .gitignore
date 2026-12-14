@@ -1,8 +1,12 @@
 other
 dataset/
+dataset_smoke/
 tests/
 data/
 outputs/
+outputs_*/
+scripts/eval_report_book.py
+.pytest_cache/
 __pycache__/
 *.py[cod]
 .DS_Store

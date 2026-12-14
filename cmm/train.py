@@ -4,6 +4,7 @@ import json
 import logging
 import multiprocessing as mp
 import multiprocessing.connection
+import os
 import random
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -17,6 +18,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from cmm.config import (
+    FreqType,
     ModelConfig,
     TrainConfig,
     save_model_experiment_config,
@@ -64,7 +66,10 @@ def resolve_device(device_str: str) -> torch.device:
     return torch.device("cpu")
 
 
-def _validate_model_and_data(model_cfg: ModelConfig, train_cfg: TrainConfig) -> Tuple[str, str]:
+def _validate_model_and_data(
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+) -> Tuple[str, str, ModelConfig]:
     meta = load_panel_meta(train_cfg.dataset_dir)
     n_features = len(meta["features"])
     if model_cfg.T != train_cfg.T:
@@ -79,7 +84,7 @@ def _validate_model_and_data(model_cfg: ModelConfig, train_cfg: TrainConfig) -> 
         raise ValueError(f"epochs 必须 >= 1，得到 {train_cfg.epochs}")
     dataset_version = read_dataset_version(train_cfg.dataset_dir)
     model_version = str(model_cfg.model_version)
-    return dataset_version, model_version
+    return dataset_version, model_version, model_cfg
 
 
 def _resolve_seed_run_dir(
@@ -217,27 +222,37 @@ def plan_seed_schedule(
     ]
 
 
+def _ensure_cache_for_train_cfg(
+    train_cfg: TrainConfig,
+    seq_len: int,
+    cache_path: Optional[str | Path] = None,
+) -> Path:
+    if cache_path is not None:
+        return Path(cache_path)
+    return ensure_feature_cache(
+        dataset_dir=train_cfg.dataset_dir,
+        freq=train_cfg.freq,
+        L=seq_len,
+        week_bar_days=train_cfg.week_bar_days,
+        feature_nan_tolerance=train_cfg.feature_nan_tolerance,
+        winsorize_method=train_cfg.winsorize_method,
+        mad_n=train_cfg.mad_n,
+        quantile_limits=train_cfg.quantile_limits,
+        x_preprocess=train_cfg.x_preprocess,
+        log_turnover=train_cfg.log_turnover,
+        frozen_end=train_cfg.frozen_end,
+        frozen_mad_n=train_cfg.frozen_mad_n,
+        cache_dir=train_cfg.cache_dir,
+    )
+
+
 def make_day_splits(
     train_cfg: TrainConfig,
     seq_len: int,
     cache_path: Optional[str | Path] = None,
 ) -> Tuple[CMMPanelDataset, CMMPanelDataset, CMMPanelDataset, Path]:
     """按时间把可用交易日分成训练、验证、测试，相邻两段隔开 purge_days，并共用特征缓存。"""
-    resolved_cache = (
-        Path(cache_path)
-        if cache_path is not None
-        else ensure_feature_cache(
-            dataset_dir=train_cfg.dataset_dir,
-            freq=train_cfg.freq,
-            L=seq_len,
-            week_bar_days=train_cfg.week_bar_days,
-            feature_nan_tolerance=train_cfg.feature_nan_tolerance,
-            winsorize_method=train_cfg.winsorize_method,
-            mad_n=train_cfg.mad_n,
-            quantile_limits=train_cfg.quantile_limits,
-            cache_dir=train_cfg.cache_dir,
-        )
-    )
+    resolved_cache = _ensure_cache_for_train_cfg(train_cfg, seq_len, cache_path=cache_path)
     eligible_days = compute_eligible_day_indices(
         cache_path=resolved_cache,
         T=train_cfg.T,
@@ -306,7 +321,10 @@ def train_one_epoch(
         accum_count += 1
         if accum_count == cur_batch:
             if train_cfg.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+                if train_cfg.grad_clip_mode == "value":
+                    torch.nn.utils.clip_grad_value_(model.parameters(), train_cfg.grad_clip)
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             accum_count = 0
@@ -359,14 +377,45 @@ def evaluate_dataset(
     return summary, factors_df
 
 
+def split_rolling_year(
+    dates: Sequence[str],
+    eligible: Sequence[int],
+    year: int,
+    purge_days: int = 11,
+) -> Tuple[List[int], List[int], List[int]]:
+    """一年滚动：样本内是过去十一年，前十年训练，后一年验证，下一年样本外。
+
+    训练段与验证段、验证段与样本外之间各空出 purge_days 个可用交易日，避免 T+1..T+11 标签重叠。
+    """
+    eligible_list = [int(i) for i in eligible]
+    pos = {day: i for i, day in enumerate(eligible_list)}
+
+    def year_of(day: int) -> int:
+        return int(str(dates[day])[:4])
+
+    train = [i for i in eligible_list if year - 11 <= year_of(i) <= year - 2]
+    val = [i for i in eligible_list if year_of(i) == year - 1]
+    test = [i for i in eligible_list if year_of(i) == year]
+    if not train or not val or not test:
+        raise ValueError(
+            f"{year} 年滚动切分不足: train={len(train)}, val={len(val)}, test={len(test)}"
+        )
+    train = [i for i in train if pos[i] < pos[val[0]] - purge_days]
+    val = [i for i in val if pos[i] < pos[test[0]] - purge_days]
+    if not train or not val or not test:
+        raise ValueError(f"{year} 年 purge={purge_days} 后切分为空")
+    return train, val, test
+
+
 def train_and_evaluate(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
     verbose: bool = True,
     run_dir: Optional[str | Path] = None,
     cache_path: Optional[str | Path] = None,
+    day_splits: Optional[Tuple[Sequence[int], Sequence[int], Sequence[int]]] = None,
 ) -> Dict[str, object]:
-    """单个 seed 完整训练并在测试段上输出因子与截面指标（完整回测交由 other/backtest）。
+    """单个 seed 完整训练并在测试段上输出因子与截面指标。组合回测不在本仓库内。
 
     Outputs saved under `outputs/{freq}/cmm-d{x}-t{y}_s{seed}_{YYYYMMDD_HHMMSS}/`:
       - cmm-d{x}-t{y}.pt      : best checkpoint (x=dataset_version, y=model_version)
@@ -381,12 +430,34 @@ def train_and_evaluate(
     set_seed(train_cfg.seed)
     seq_len = train_cfg.resolved_seq_len()
 
-    dataset_version, model_version = _validate_model_and_data(model_cfg, train_cfg)
+    dataset_version, model_version, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
     model_tag = f"cmm-d{dataset_version}-t{model_version}"
 
-    train_ds, val_ds, test_ds, resolved_cache = make_day_splits(
-        train_cfg, seq_len, cache_path=cache_path
-    )
+    if day_splits is None:
+        train_ds, val_ds, test_ds, resolved_cache = make_day_splits(
+            train_cfg, seq_len, cache_path=cache_path
+        )
+    else:
+        train_idx, val_idx, test_idx = day_splits
+        resolved_cache = _ensure_cache_for_train_cfg(train_cfg, seq_len, cache_path=cache_path)
+        common = dict(
+            dataset_dir=train_cfg.dataset_dir,
+            cache_path=resolved_cache,
+            T=train_cfg.T,
+            half_life=train_cfg.half_life,
+            mmap=train_cfg.mmap,
+        )
+        train_ds = CMMPanelDataset(day_indices=train_idx, **common)
+        val_ds = CMMPanelDataset(day_indices=val_idx, **common)
+        test_ds = CMMPanelDataset(day_indices=test_idx, **common)
+
+    split_info = {
+        "mode": "custom" if day_splits is not None else "ratio",
+        "purge_days": int(train_cfg.purge_days),
+        "train": {"n_days": len(train_ds), "start": train_ds.dates[0], "end": train_ds.dates[-1]},
+        "val": {"n_days": len(val_ds), "start": val_ds.dates[0], "end": val_ds.dates[-1]},
+        "test": {"n_days": len(test_ds), "start": test_ds.dates[0], "end": test_ds.dates[-1]},
+    }
 
     if run_dir is not None:
         out_dir = Path(run_dir)
@@ -412,6 +483,7 @@ def train_and_evaluate(
         train_cfg=train_cfg,
         dataset_version=dataset_version,
         run_dir=out_dir,
+        split_info=split_info,
     )
     logger = _setup_run_logger(log_path, verbose=verbose)
 
@@ -422,8 +494,12 @@ def train_and_evaluate(
             lr=train_cfg.lr,
             weight_decay=train_cfg.weight_decay,
         )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(train_cfg.epochs, 1)
+        scheduler = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=max(train_cfg.epochs, 1)
+            )
+            if train_cfg.lr_schedule == "cosine"
+            else None
         )
 
         best_val_ric = -float("inf")
@@ -459,15 +535,24 @@ def train_and_evaluate(
             train_cfg.purge_days,
         )
         logger.info(
-            "Input: L=%d, F=%d, T=%d, H=%.2f | loss=%s | gate=%s | act=%s | wd=%.6g | clip=%.6g",
+            "Input: L=%d, F=%d, T=%d, H=%.2f | layers=%d, hidden=%d | loss=%s (mse_std=%s) | "
+            "abs_r=%s | x=%s (log_to=%s) | lr=%.4g (%s) | batch_days=%d | wd=%.6g | clip_%s=%.6g",
             seq_len,
             model_cfg.input_dim,
             model_cfg.T,
             train_cfg.half_life,
+            model_cfg.num_layers,
+            model_cfg.hidden_size,
             train_cfg.loss_type,
-            model_cfg.gate_mode,
-            model_cfg.weight_act,
+            train_cfg.mse_standardize_alpha,
+            model_cfg.use_abs_return,
+            train_cfg.x_preprocess,
+            train_cfg.resolved_log_turnover(),
+            train_cfg.lr,
+            train_cfg.lr_schedule,
+            train_cfg.batch_days,
             train_cfg.weight_decay,
+            train_cfg.grad_clip_mode,
             train_cfg.grad_clip,
         )
 
@@ -484,7 +569,8 @@ def train_and_evaluate(
             train_loss = train_one_epoch(
                 model, train_loader, optimizer, device, train_cfg, n_steps=len(train_ds)
             )
-            scheduler.step()
+            if scheduler is not None:
+                scheduler.step()
 
             val_summary, _ = evaluate_dataset(
                 model,
@@ -502,7 +588,9 @@ def train_and_evaluate(
                 }
             )
 
-            improved = val_summary.mean_rank_ic > best_val_ric
+            improved = np.isfinite(val_summary.mean_rank_ic) and (
+                val_summary.mean_rank_ic > best_val_ric
+            )
             logger.info(
                 "[s%d] Epoch %03d/%03d | loss=%+.4f | val_IC=%+.4f | val_RankIC=%+.4f "
                 "(IR=%+.2f, win=%.1f%%)%s",
@@ -547,6 +635,10 @@ def train_and_evaluate(
                     )
                     break
 
+        if best_epoch == 0 or not ckpt_path.is_file():
+            raise RuntimeError(
+                f"训练未产生有限的验证集 RankIC（可能出现 NaN/Inf），未保存 checkpoint: {ckpt_path}"
+            )
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state"])
 
@@ -557,7 +649,9 @@ def train_and_evaluate(
             model, test_ds, device, num_workers=train_cfg.num_workers
         )
 
-        test_factors_df.to_parquet(factors_path, index=False)
+        factors_tmp = factors_path.with_name(f"{factors_path.name}.tmp.{os.getpid()}")
+        test_factors_df.to_parquet(factors_tmp, index=False)
+        os.replace(factors_tmp, factors_path)
 
         result: Dict[str, object] = {
             "model_name": model_tag,
@@ -572,6 +666,7 @@ def train_and_evaluate(
             "factors_file": str(factors_path),
             "log_file": str(log_path),
             "config_file": str(config_path),
+            "split": split_info,
             "best_epoch": best_epoch,
             "val": val_summary.to_dict(),
             "test": test_summary.to_dict(),
@@ -616,6 +711,7 @@ def _run_seed_worker(
     seed_dir: str,
     cache_path: str,
     verbose: bool,
+    day_splits: Optional[Tuple[List[int], List[int], List[int]]] = None,
 ) -> None:
     """Top-level spawn worker for training a single seed on its bound GPU."""
     train_and_evaluate(
@@ -624,6 +720,7 @@ def _run_seed_worker(
         verbose=verbose,
         run_dir=Path(seed_dir),
         cache_path=Path(cache_path),
+        day_splits=day_splits,
     )
 
 
@@ -686,6 +783,8 @@ def train_ensemble(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
     verbose: bool = True,
+    cache_path: Optional[str | Path] = None,
+    day_splits: Optional[Tuple[Sequence[int], Sequence[int], Sequence[int]]] = None,
 ) -> Dict[str, object]:
     """完整训练多个 seed 并按 `tradeDate + secID` 等权平均测试集 alpha 写入 `_ens` 目录。
 
@@ -695,7 +794,7 @@ def train_ensemble(
     - 多卡 CUDA 环境下通过 `spawn` 子进程按 `i % n_gpus` 绑卡并发，默认每卡 1 进程（4 卡时 4+2），
       `jobs_per_gpu=2` 时 6 进程同时运行；无 CUDA 时串行执行，不使用 DataParallel。
     """
-    dataset_version, model_version = _validate_model_and_data(model_cfg, train_cfg)
+    dataset_version, model_version, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
     model_tag = f"cmm-d{dataset_version}-t{model_version}"
     seq_len = train_cfg.resolved_seq_len()
 
@@ -706,16 +805,11 @@ def train_ensemble(
     )
 
     # Build/verify the shared feature cache ONCE before launching any seed process
-    cache_path = ensure_feature_cache(
-        dataset_dir=train_cfg.dataset_dir,
-        freq=train_cfg.freq,
-        L=seq_len,
-        week_bar_days=train_cfg.week_bar_days,
-        feature_nan_tolerance=train_cfg.feature_nan_tolerance,
-        winsorize_method=train_cfg.winsorize_method,
-        mad_n=train_cfg.mad_n,
-        quantile_limits=train_cfg.quantile_limits,
-        cache_dir=train_cfg.cache_dir,
+    resolved_cache = _ensure_cache_for_train_cfg(train_cfg, seq_len, cache_path=cache_path)
+    normalized_splits: Optional[Tuple[List[int], List[int], List[int]]] = (
+        ([int(i) for i in day_splits[0]], [int(i) for i in day_splits[1]], [int(i) for i in day_splits[2]])
+        if day_splits is not None
+        else None
     )
 
     seed_dirs, ens_dir = _allocate_ensemble_dirs(
@@ -731,12 +825,38 @@ def train_ensemble(
     ens_metrics_path = ens_dir / "metrics.json"
     ens_factors_path = ens_dir / "test_factors.parquet"
 
+    all_dates = load_panel_meta(train_cfg.dataset_dir)["dates"]
+    if normalized_splits is not None:
+        tr, va, te = normalized_splits
+        split_mode = "custom"
+    else:
+        eligible_days = compute_eligible_day_indices(
+            cache_path=resolved_cache,
+            T=train_cfg.T,
+            min_stocks_per_day=train_cfg.min_stocks_per_day,
+        )
+        tr, va, te = split_indices_by_time(
+            eligible_days,
+            train_ratio=train_cfg.train_ratio,
+            val_ratio=train_cfg.val_ratio,
+            purge_days=train_cfg.purge_days,
+        )
+        split_mode = "ratio"
+    split_info: Dict[str, object] = {
+        "mode": split_mode,
+        "purge_days": int(train_cfg.purge_days),
+        "train": {"n_days": len(tr), "start": all_dates[tr[0]], "end": all_dates[tr[-1]]},
+        "val": {"n_days": len(va), "start": all_dates[va[0]], "end": all_dates[va[-1]]},
+        "test": {"n_days": len(te), "start": all_dates[te[0]], "end": all_dates[te[-1]]},
+    }
+
     save_model_experiment_config(
         ens_config_path,
         model_cfg=model_cfg,
         train_cfg=train_cfg,
         dataset_version=dataset_version,
         run_dir=ens_dir,
+        split_info=split_info,
     )
 
     logger = _setup_run_logger(ens_log_path, verbose=verbose)
@@ -751,7 +871,7 @@ def train_ensemble(
             "cuda-multiprocess" if parallel else "serial",
             train_cfg.jobs_per_gpu,
         )
-        logger.info("Shared feature cache: %s", cache_path)
+        logger.info("Shared feature cache: %s", resolved_cache)
 
         seed_results: List[Dict[str, object]] = []
 
@@ -763,7 +883,8 @@ def train_ensemble(
                     train_cfg=seed_t_cfg,
                     verbose=verbose,
                     run_dir=sdir,
-                    cache_path=cache_path,
+                    cache_path=resolved_cache,
+                    day_splits=normalized_splits,
                 )
                 seed_results.append(res)
         else:
@@ -788,7 +909,14 @@ def train_ensemble(
                         )
                         proc = ctx.Process(
                             target=_run_seed_worker,
-                            args=(model_cfg, seed_t_cfg, str(sdir), str(cache_path), verbose),
+                            args=(
+                                model_cfg,
+                                seed_t_cfg,
+                                str(sdir),
+                                str(resolved_cache),
+                                verbose,
+                                normalized_splits,
+                            ),
                         )
                         proc.start()
                         active.append((task, proc))
@@ -825,7 +953,9 @@ def train_ensemble(
         # Equal-weight average of test alpha by (tradeDate, secID); keep all seed dirs intact
         factor_paths = [Path(str(res["factors_file"])) for res in seed_results]
         ens_factors_df = average_seed_factors(factor_paths)
-        ens_factors_df.to_parquet(ens_factors_path, index=False)
+        ens_factors_tmp = ens_factors_path.with_name(f"{ens_factors_path.name}.tmp.{os.getpid()}")
+        ens_factors_df.to_parquet(ens_factors_tmp, index=False)
+        os.replace(ens_factors_tmp, ens_factors_path)
 
         ens_summary = evaluate_factor_frame(ens_factors_df)
 
@@ -835,10 +965,11 @@ def train_ensemble(
             "model_version": model_version,
             "freq": train_cfg.freq,
             "run_dir": str(ens_dir),
-            "cache_dir": str(cache_path),
+            "cache_dir": str(resolved_cache),
             "factors_file": str(ens_factors_path),
             "log_file": str(ens_log_path),
             "config_file": str(ens_config_path),
+            "split": split_info,
             "seeds": [t.seed for t in tasks],
             "seed_runs": [
                 {

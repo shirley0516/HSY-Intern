@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Any, Dict, Literal, Optional, Tuple, Type, TypeVar
 
 FreqType = Literal["week", "day", "ms"]
-GateMode = Literal["last_step", "per_step"]
-WeightAct = Literal["softmax", "sigmoid"]
 LossType = Literal["neg_ic", "mse"]
+XPreprocess = Literal["cross_section", "frozen_2016"]
+GradClipMode = Literal["norm", "value"]
+LRSchedule = Literal["cosine", "none"]
 
 DEFAULT_SEQ_LEN = {
     "day": 20,
@@ -89,10 +90,6 @@ class ModelConfig:
     hidden_size: int = 64
     num_layers: int = 1
     dropout: float = 0.0
-
-    # Ablation switches corresponding to README.md
-    gate_mode: GateMode = "last_step"
-    weight_act: WeightAct = "softmax"
     use_abs_return: bool = False
     learnable_lambda: bool = False
 
@@ -125,6 +122,12 @@ class TrainConfig:
     winsorize_method: Literal["mad", "quantile"] = "mad"
     mad_n: float = 3.0
     quantile_limits: Tuple[float, float] = (0.01, 0.99)
+    # cross_section: 当日截面 MAD/分位数去极值 + 标准化（与日期无关的通用库默认值）。
+    # frozen_2016: frozen_end 前整张面板中位数 ± frozen_mad_n 倍原始离差，之后固定（实盘日/周频最优）。
+    x_preprocess: XPreprocess = "cross_section"
+    log_turnover: bool = True
+    frozen_end: str = "20160101"
+    frozen_mad_n: float = 7.0
     min_stocks_per_day: int = 30
     mmap: bool = True
     num_workers: int = 0
@@ -134,14 +137,16 @@ class TrainConfig:
     val_ratio: float = 0.2
     purge_days: int = 11
 
-    # Optimization
+    # Optimization (confirmed optimal defaults from controlled ablation)
     loss_type: LossType = "neg_ic"
     mse_standardize_alpha: bool = False
     epochs: int = 30
     lr: float = 1e-3
+    lr_schedule: LRSchedule = "none"
     weight_decay: float = 0.0
-    grad_clip: float = 0.0
-    batch_days: int = 4          # gradient accumulation across trading days
+    grad_clip: float = 3.0
+    grad_clip_mode: GradClipMode = "value"
+    batch_days: int = 1          # gradient accumulation across trading days
     patience: int = 8
     seed: int = DEFAULT_SEEDS[0]
     seeds: Tuple[int, ...] = DEFAULT_SEEDS
@@ -152,6 +157,9 @@ class TrainConfig:
         if self.L is not None:
             return self.L
         return DEFAULT_SEQ_LEN[self.freq]
+
+    def resolved_log_turnover(self) -> bool:
+        return True if self.log_turnover is None else bool(self.log_turnover)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -178,6 +186,7 @@ def save_model_experiment_config(
     train_cfg: TrainConfig,
     dataset_version: Optional[str] = None,
     run_dir: Optional[str | Path] = None,
+    split_info: Optional[Dict[str, Any]] = None,
 ) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -187,6 +196,8 @@ def save_model_experiment_config(
     if dataset_version is not None:
         payload["dataset_version"] = str(dataset_version)
     payload["model_version"] = str(model_cfg.model_version)
+    if split_info is not None:
+        payload["split"] = split_info
     payload["model"] = model_cfg.to_dict()
     payload["train"] = train_cfg.to_dict()
     with open(p, "w", encoding="utf-8") as f:

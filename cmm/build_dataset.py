@@ -115,6 +115,7 @@ def compute_r_and_labels(
 
 
 _LOCKED_SPEC_KEYS = (
+    "begin_date",
     "label_start",
     "label_end",
     "neutralize_label",
@@ -251,6 +252,17 @@ def _open_panel_job(cfg: DatasetConfig, begin_date: str, end_date: str) -> _Pane
                 raise ValueError(
                     f"断点目录 {out_dir} 的 {key}={state.get(key)!r} 与当前配置 {spec[key]!r} 不一致"
                 )
+        prev_root = state.get("offline_root")
+        if prev_root and Path(str(prev_root)).resolve() != Path(str(spec["offline_root"])).resolve():
+            raise ValueError(
+                f"断点目录 {out_dir} 的 offline_root={prev_root!r} 与当前配置 {spec['offline_root']!r} 不一致"
+            )
+        if state.get("end_date") != spec["end_date"]:
+            print(
+                f"[panel] resume keeps locked end_date={state.get('end_date')} "
+                f"(ignoring requested end_date={spec['end_date']})",
+                flush=True,
+            )
 
     print(
         f"[panel] dir={out_dir} range={state['begin_date']}~{state['end_date']}",
@@ -524,6 +536,7 @@ def build_panel(
     neutralize_label: bool | None = None,
     pool_path: str | None = None,
     min_stocks_per_day: int | None = None,
+    skip_minutes: bool = False,
 ) -> Dict[str, object]:
     """从离线库构建 CMM 面板，供 week / day / ms 三个频率共用。
 
@@ -534,6 +547,7 @@ def build_panel(
     4. 按交易日读取申万一级行业（neutralize_label=True 时）
     5. 计算全市场标准化收益率 r_cs 与中性化未来收益标签 y_label
     6. 将 1 分钟年包聚合成 8 根后复权半小时 K 线，写入 bar30m.npy 与 ms_valid.npy
+       （skip_minutes=True 时跳过，ms_valid 全为 False，只供 day / week）
     """
     cfg = DatasetConfig.from_json(config_path) if config_path else DatasetConfig()
     cfg.offline_root = str(offline_root)
@@ -560,7 +574,21 @@ def build_panel(
     )
     industry = _step_industry(job, sec_ids)
     valid_mask = _step_labels(job, close_adj, pre_close_adj, is_open, mcap, industry, sec_ids)
-    ms_valid = _step_minutes(job, sec_ids, daily, vol_n, adj_factor, is_open)
+    if skip_minutes:
+        bar_path = job.out_dir / "bar30m.npy"
+        ms_valid_path = job.out_dir / "ms_valid.npy"
+        if job.state.get("minutes_done") and bar_path.is_file() and ms_valid_path.is_file():
+            print("[panel] skip minute bars (keeping existing bar30m.npy / ms_valid.npy)", flush=True)
+            ms_valid = np.load(ms_valid_path)
+        else:
+            print("[panel] skip minute bars (day/week only)", flush=True)
+            ms_valid = np.zeros(len(job.trade_dates), dtype=bool)
+            np.save(ms_valid_path, ms_valid)
+            if job.state.get("minutes_done"):
+                job.state["minutes_done"] = False
+                _save_state(job.state_path, job.state)
+    else:
+        ms_valid = _step_minutes(job, sec_ids, daily, vol_n, adj_factor, is_open)
     meta = write_meta(
         job.out_dir,
         cfg,
