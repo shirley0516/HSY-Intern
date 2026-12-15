@@ -21,7 +21,7 @@ gate(t) &= Sigmoid(Linear_3(hidden))
 \end{aligned}
 \]
 
-其中 \(s_{mom}\)、\(s_{rev}\) 为标量，在过去 \(T\) 个交易日内共享。\(gate(t)\) 由 GRU 最后一步隐藏状态经线性层映射到 \(T\) 维，再逐维做 sigmoid。
+其中 GRU 无 Attention，且只读取个股量价时间序列 \(x\)，过去 \(T\) 日标准化收益序列 \(r(t)\) 不输入 GRU。\(hidden\) 取 GRU 最后一步隐藏状态：\(s_{mom}\)、\(s_{rev}\) 为标量，在过去 \(T\) 个交易日内共享；\(gate(t)\) 经线性层映射到 \(T\) 维后逐维做 sigmoid。
 
 历史每日权重：
 
@@ -36,17 +36,18 @@ w(t)=&\ gate(t)\cdot\sigma(s_{mom}\cdot r(t)+\lambda(t))\\
 
 \(\lambda(t)\) 是时间半衰系数，\(t\) 越大 \(\lambda(t)\) 越大。
 
-损失函数：动量因子 \(\alpha\) 与标签的 \(-IC\)。
+损失函数：默认使用动量因子 \(\alpha\) 与中性化并截面标准化后收益标签的 \(-IC\)（原报告正文写作 MSE、结构图写作 \(-IC\)；预测与标签同截面标准化时二者等价，代码同时保留 `mse` 选项供对照）。
 
-状态标量的作用：
+状态标量与权重设计的作用：
 
 - \(gate(t)\) 接近 1 时第一项占优，当天偏向动量；接近 0 时第二项占优，当天偏向反转；\(gate(t)\in(0,1)\) 配合正值权重输出可保证 \(|w(t)|\le 1\)。
 - \(|s_{mom}|\)、\(|s_{rev}|\) 越大，权重越稀疏，个别交易日对未来收益率排序的影响越高。
 - \(s_{mom}\)、\(s_{rev}\) 越接近 0，权重越接近时间半衰加权，退化为传统动量因子。
+- 权重函数依赖 \(r(t)\)，使收益率波动更剧烈、信息含量更丰富的交易日获得更大权重关注。
 
 ## 构建 dataset
 
-本实现支持三个量价频率：`week`、`day`、`ms`，全部从同一个离线库目录构建，落盘为内存映射面板 `dataset/`（`float32`），训练时直接读取 `dataset/` 下的面板 `.npy`（不读 `chunks/`），三个频率共用同一份 `r_cs`、`y_label`、`valid_mask`。
+本实现覆盖原报告中的三个 K 线量价频率：`week`、`day`、`ms`（不含 `l2` / `fund` 数据集、ResNet 前端与下游决策树二阶段加权），全部从同一个离线库目录构建，落盘为内存映射面板 `dataset/`（`float32`），训练时直接读取 `dataset/` 下的面板 `.npy`（不读 `chunks/`），三个频率共用同一份 `r_cs`、`y_label`、`valid_mask`。
 
 ### 离线库输入与命令
 
@@ -67,18 +68,18 @@ python scripts/build_dataset.py --offline-root /path/to/offline_root --config co
 | `bar30m.npy` | `(D, 8, S, 6)` `float32` | 由 1 分钟年包聚合的后复权半小时 K 线（`930..1000`、`1001..1030`、...、`1101..1130`、`1300..1330`、...、`1431..1500`），换手按半小时成交量占日实际成交量 `volumeN` 的比例分摊（不聚合分钟数据时不生成） |
 | `ms_valid.npy` | `(D,)` `bool` | 当天是否有有效半小时 K 线（1 分钟年包覆盖区间内为 `True`，不聚合分钟数据时全为 `False`） |
 | `r_cs.npy` | `(D, S)` `float32` | 当日收盘收益率 `closeA / preCloseA - 1`（仅开市股参与统计），全市场截面 MAD 去极值 + 标准化，非开市/缺失填 `0` |
-| `y_label.npy` | `(D, S)` `float32` | 未来第 1 至第 11 个交易日的复权收盘收益率；对在池且开市股票做 MAD 去极值、申万一级行业 + 对数流通市值 OLS 中性化，再截面标准化 |
+| `y_label.npy` | `(D, S)` `float32` | 未来第 1 至第 11 个交易日的复权收盘收益率；对在池且开市股票做 MAD 去极值、申万一级行业 + 对数流通市值 OLS 中性化，再截面标准化（原报告只写「中性化加截面标准化」，同系列报告用中信一级行业与市值，当前按离线库字段落地） |
 | `valid_mask.npy` | `(D, S)` `bool` | 当日有效样本掩码（在现成票池中值为 1、当日开市、未来标签及中性化字段完整） |
 | `meta.json` / `config.json` | JSON | 日期轴、股票轴、特征名与构建配置 |
 
 ### 特征缺失处理、预处理与按频率缓存（`CMMPanelDataset`）
 
-\(T\) 为收益率权重窗口交易日数（默认 `20`），\(L\) 为 GRU 输入 K 线根数（默认 `day=20`、`week=20`（每根聚合 5 个交易日）、`ms=40`（5 个交易日 × 8 根半小时线）），\(F=6\)。
+\(T\) 为收益率权重窗口交易日数（默认 `20`，与原报告图 7 回看 20 日一致；原报告正文记为符号 \(T\)、\(N\) 而未固定训练超参），\(L\) 为 GRU 输入 K 线根数（独立可配，默认 `day=20`、`week=20`（每根聚合 5 个交易日）、`ms=40`（5 个交易日 × 8 根半小时线）），\(F=6\)。
 
 对 GRU 输入窗口 `x`（在按频率聚合之后、价格归一化之前）按每只股票执行缺失处理：
 - **最老一根（索引 `0`）任一特征缺失**：直接丢弃该股票当天样本，禁止用后面的值回填。
 - **其后连续缺失段长度不超过容忍根数（默认 2）**：六列一起从最近一根完整 bar 前向填充。
-- **任意一段连续缺失长于这个容忍**：直接丢弃该股票当天样本；`x`、`r`、`y` 同步过滤。容忍变大时保留更多样本，也会填进更多重复的滞后 K 线；设为 0 时，窗口里任一根本缺失都会丢掉该股票。
+- **任意一段连续缺失长于这个容忍**：直接丢弃该股票当天样本；`x`、`r`、`y` 同步过滤。容忍变大时保留更多样本，也会填进更多重复的滞后 K 线；设为 0 时，窗口里任一根缺失都会丢掉该股票。
 - **归一化与去极值标准化**：5 个价格列除以窗口末有效收盘价再减 1，换手率默认先取对数；归一化后若个别股票出现非有限值（如异常收盘价或负换手）仅丢弃该股票样本。标准化有两种，都保留缺失、不填 0；若标准化后仍有非有限值，当天的特征缓存会报错停掉：
   - **2016 年前冻结**（`configs/model_t1.json` 的日频、周频默认）：只用 2016 年 1 月 1 日之前的样本，按列估计中位数、原始 MAD（默认 7 倍，MAD 过小的列不截断）以及截断后的均值和标准差，之后整张面板共用。这样保留跨市场环境的纵向幅度，又不会用到 2016 年之后的样本。统计量写在缓存目录的 `frozen_stats.npz`。半小时线从 2016 年才有，训练这个频率时改为当日截面标准化，或把冻结截止日期移到已有样本之后。
   - **当日截面**（不读 JSON 时的默认）：每个交易日单独做 MAD 或分位数去极值，再做 z-score。
@@ -103,7 +104,7 @@ python scripts/run_train.py --config configs/model_t1.json --freq day
 python scripts/run_train.py --config configs/model_t1.json --freq week
 
 # 半小时频。分钟数据从 2016 年起，特征要改成当日截面标准化
-python scripts/run_train.py --config configs/model_t1.json --freq ms
+python scripts/run_train.py --config configs/model_t1.json --freq ms --x-preprocess cross_section
 ```
 
 ### 2. 按年滚动训练（`scripts/run_rolling.py`）
@@ -122,7 +123,6 @@ python scripts/run_rolling.py --config configs/model_t1.json --freq day --years 
   - 集成：`outputs/{freq}/cmm-d{x}-t{y}_ens_{YYYYMMDD_HHMMSS}/`（含 `config.json`、`ensemble.log`、`metrics.json`、`test_factors.parquet`）
   - 按年滚动：`outputs_rolling/{freq}/`（含 `rolling_config.json`、`y{year}_s{seed}/`、`y{year}_ens.parquet`、`rolling_factors.parquet`）
   - 配置文件记下实际输出目录和实际切分区间，不把目录名写回实验名。
-- 训练和验证只计算截面指标：IC、ICIR、RankIC、RankICIR、胜率，以及按滞后期统计的权重均值。组合回测不在本仓库内。
 
 ## 参考文献
 
