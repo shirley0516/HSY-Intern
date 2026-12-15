@@ -128,6 +128,4 @@ python scripts/run_rolling.py --config configs/model_t1.json --freq day --years 
 
 【1】Beckmeyer, Heiner & Wiedemann, Timo. (2025). All Days Are Not Created Equal: Understanding Momentum by Learning to Weight Past Returns. Journal of Banking & Finance. 10.1016/j.jbankfin.2025.107565.
 
-【2】陶文启. (2026). 基于 CMM 网络的动量因子挖掘模型. 华源证券金融工程与 FOF 团队路演材料. 2026-10-28.
-
-【3】杨怡玲、陶文启. (2026). CMM：融合动量与反转的 alpha 因子挖掘模型——量化选股系列之三. 华源证券金工深度报告. 2026-11-10.
+【2】杨怡玲、陶文启. (2026). CMM：融合动量与反转的 alpha 因子挖掘模型——量化选股系列之三. 华源证券金工深度报告. 2026-11-10.
