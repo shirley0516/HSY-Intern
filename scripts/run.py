@@ -1,39 +1,47 @@
-"""按年滚动训练 CMM：过去十一年里前十年训练、后一年验证，下一年样本外，多种子等权集成。
+"""日频、周频、半小时按年滚动。不需要命令行参数。
 
-支持 CLI 参数覆盖配置、配置一致性校验的断点续跑、防前视泄露检查以及多卡 CUDA 并发调度。
+离线库放在项目的 data/ 下。
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import multiprocessing as mp
 import multiprocessing.connection
 import os
 import sys
 from dataclasses import asdict, replace
+from datetime import date
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Sequence, Tuple
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+import numpy as np
 import pandas as pd
 
+from cmm.build_dataset import build_panel
 from cmm.config import (
     DEFAULT_SEQ_LEN,
+    FREQ_DATASET_VERSION,
     ModelConfig,
     TrainConfig,
+    cmm_artifact_dirs,
+    frequency_cache_dir,
     load_model_experiment_config,
+    period_name,
     save_model_experiment_config,
 )
+from cmm.data_source import minute_year_archives
 from cmm.dataset import compute_eligible_day_indices, ensure_feature_cache, load_panel_meta
 from cmm.train import (
     SeedTask,
     _run_seed_worker,
     _validate_model_and_data,
     average_seed_factors,
+    factors_to_wide,
     plan_seed_schedule,
     split_rolling_year,
     train_and_evaluate,
@@ -69,19 +77,9 @@ _RESUME_TRAIN_KEYS = (
 )
 
 
-def _parse_years(spec: str) -> List[int]:
-    if ":" in spec:
-        start_s, end_s = spec.split(":", 1)
-        start, end = int(start_s), int(end_s)
-        if end < start:
-            raise ValueError(f"非法年份范围: {spec}")
-        return list(range(start, end + 1))
-    return [int(tok) for tok in spec.split(",") if tok.strip()]
-
-
-def _write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
+def _write_parquet_atomic(df: pd.DataFrame, path: Path, *, index: bool = False) -> None:
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    df.to_parquet(tmp, index=False)
+    df.to_parquet(tmp, index=index)
     os.replace(tmp, path)
 
 
@@ -137,7 +135,7 @@ def _check_resume_compatibility(
             summary += f" ... (共 {len(diffs)} 项不一致)"
         raise RuntimeError(
             f"断点续跑冲突：目录 {run_dir} 的已有结果与当前配置不一致 ({summary})。"
-            "请换一个新的 --output-dir，或显式传入 --overwrite 覆盖重跑"
+            "请删掉该期目录后重跑"
         )
 
 
@@ -154,76 +152,14 @@ def _check_frozen_leakage(
     if val_start < str(train_cfg.frozen_end):
         raise ValueError(
             f"样本外年份 {year} 对应的验证段起始日 {val_start} 早于 frozen_end={train_cfg.frozen_end!r}，"
-            "会导致冻结统计量包含验证集信息；请调整 --years、--frozen-end 或改用 --x-preprocess cross_section"
+            "会导致冻结统计量包含验证集信息"
         )
     test_start = str(dates[test_idx[0]])
     if test_start < str(train_cfg.frozen_end):
         raise ValueError(
             f"样本外年份 {year} 起始日 {test_start} 早于 frozen_end={train_cfg.frozen_end!r}，"
-            "会导致冻结统计量包含测试集信息；请调整 --years、--frozen-end 或改用 --x-preprocess cross_section"
+            "会导致冻结统计量包含测试集信息"
         )
-
-
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="按年滚动训练 CMM（支持多卡并发与安全断点续跑）")
-    p.add_argument("--config", default=str(_ROOT / "configs" / "model_t1.json"))
-    p.add_argument("--model-version", default=None)
-    p.add_argument("--dataset-dir", default=None)
-    p.add_argument("--cache-dir", default=None)
-    p.add_argument("--output-dir", default=str(_ROOT / "outputs_rolling"))
-    p.add_argument("--freq", choices=["week", "day", "ms"], default=None)
-    p.add_argument(
-        "--years",
-        default="2017:2026",
-        help="样本外年份范围（如 2017:2026 或 2018,2019,2020）",
-    )
-    p.add_argument(
-        "--seeds",
-        type=int,
-        nargs="+",
-        default=None,
-        help="多种子列表；缺省沿用 --config 或 TrainConfig 默认（6 个种子）",
-    )
-    p.add_argument("--device", default=None)
-    p.add_argument("--jobs-per-gpu", type=int, default=None)
-    p.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="忽略已有断点结果，强制重新训练每个 year/seed",
-    )
-
-    # Feature & preprocessing
-    p.add_argument("--T", type=int, default=None)
-    p.add_argument("--L", type=int, default=None)
-    p.add_argument("--week-bar-days", type=int, default=None)
-    p.add_argument("--half-life", type=float, default=None)
-    p.add_argument("--feature-nan-tolerance", type=int, default=None)
-    p.add_argument("--x-preprocess", choices=["cross_section", "frozen_2016"], default=None)
-    p.add_argument("--log-turnover", action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument("--frozen-end", default=None)
-    p.add_argument("--frozen-mad-n", type=float, default=None)
-    p.add_argument("--num-workers", type=int, default=None)
-
-    # Model
-    p.add_argument("--hidden-size", type=int, default=None)
-    p.add_argument("--num-layers", type=int, default=None)
-    p.add_argument("--dropout", type=float, default=None)
-    p.add_argument("--use-abs-return", action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument("--learnable-lambda", action=argparse.BooleanOptionalAction, default=None)
-
-    # Optimization
-    p.add_argument("--loss-type", choices=["neg_ic", "mse"], default=None)
-    p.add_argument("--mse-standardize-alpha", action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument("--epochs", type=int, default=None)
-    p.add_argument("--patience", type=int, default=None)
-    p.add_argument("--batch-days", type=int, default=None)
-    p.add_argument("--lr", type=float, default=None)
-    p.add_argument("--lr-schedule", choices=["cosine", "none"], default=None)
-    p.add_argument("--weight-decay", type=float, default=None)
-    p.add_argument("--grad-clip", type=float, default=None)
-    p.add_argument("--grad-clip-mode", choices=["norm", "value"], default=None)
-    p.add_argument("--purge-days", type=int, default=None)
-    return p.parse_args()
 
 
 def _run_year_seeds(
@@ -243,7 +179,7 @@ def _run_year_seeds(
     factor_paths: List[Path] = []
     todo: List[Tuple[SeedTask, Path]] = []
     for task in tasks:
-        run_dir = out_dir / f"y{year}_s{task.seed}"
+        run_dir = out_dir / period_name(year, train_cfg.period_origin) / f"s{task.seed}"
         factors = run_dir / "test_factors.parquet"
         metrics = run_dir / "metrics.json"
         factor_paths.append(factors)
@@ -317,91 +253,61 @@ def _run_year_seeds(
     return factor_paths
 
 
-def main() -> None:
-    args = parse_args()
-    years = _parse_years(args.years)
-    if args.config:
-        model_cfg, train_cfg = load_model_experiment_config(args.config)
-    else:
-        model_cfg, train_cfg = ModelConfig(), TrainConfig()
+DATA = _ROOT / "data"
+PANEL, _, _ = cmm_artifact_dirs(_ROOT, "1", "1")
+FREQS = ("day", "week", "ms")
+PANEL_READY = ("daily.npy", "daily_vol.npy", "r_cs.npy", "y_label.npy", "valid_mask.npy", "meta.json")
 
-    # Model overrides
-    if args.model_version is not None:
-        model_cfg.model_version = str(args.model_version)
-    if args.T is not None:
-        model_cfg.T = args.T
-    if args.hidden_size is not None:
-        model_cfg.hidden_size = args.hidden_size
-    if args.num_layers is not None:
-        model_cfg.num_layers = args.num_layers
-    if args.dropout is not None:
-        model_cfg.dropout = args.dropout
-    if args.use_abs_return is not None:
-        model_cfg.use_abs_return = args.use_abs_return
-    if args.learnable_lambda is not None:
-        model_cfg.learnable_lambda = args.learnable_lambda
 
-    # Train overrides (only override config fields when explicitly passed on CLI)
+def dirs_for(freq: str) -> tuple[Path, Path, Path]:
+    return cmm_artifact_dirs(_ROOT, FREQ_DATASET_VERSION[freq], "1")
+
+
+def panel_has_minutes(dataset: Path) -> bool:
+    bar = dataset / "bar30m.npy"
+    valid = dataset / "ms_valid.npy"
+    if not bar.is_file() or not valid.is_file():
+        return False
+    return bool(np.load(valid).any())
+
+
+def ensure_panel() -> None:
+    daily = DATA / "LX_STK_BASIC_DAILY"
+    pool = DATA / "LX_STK_POOL_BASIC" / "advanceWholeMarketNew.parquet"
+    if not daily.is_dir() or not pool.is_file():
+        raise SystemExit(f"离线库不在 {DATA}。请把日线库和票池放在项目的 data/ 下。")
+    if not minute_year_archives(DATA):
+        raise SystemExit(f"半小时训练需要 {DATA} 下的 LX_STK_BASIC_1MIN_年份.tar 或 .tar.gz。")
+    have_daily = all((PANEL / name).is_file() for name in PANEL_READY)
+    if have_daily and panel_has_minutes(PANEL):
+        print(f"已有面板 {PANEL}，跳过构建", flush=True)
+        return
+    print(f"从 {DATA} 构建面板到 {PANEL}", flush=True)
+    build_panel(
+        offline_root=DATA,
+        begin_date="20060104",
+        end_date=date.today().strftime("%Y%m%d"),
+        dataset_dir=PANEL,
+        config_path=PANEL / "D1.json",
+        skip_minutes=False,
+    )
+
+
+def roll(freq: str) -> None:
+    dataset, model, result = dirs_for(freq)
+    cache = frequency_cache_dir(dataset, FREQ_DATASET_VERSION[freq])
+    model_cfg, train_cfg = load_model_experiment_config(model.with_suffix(".json"))
     train_cfg = replace(
         train_cfg,
-        output_dir=str(args.output_dir),
+        freq=freq,
+        dataset_dir=str(dataset),
+        cache_dir=str(cache),
+        output_dir=str(model),
     )
-    if args.seeds is not None:
-        train_cfg.seeds = tuple(args.seeds)
-    if args.dataset_dir is not None:
-        train_cfg.dataset_dir = str(args.dataset_dir)
-    if args.cache_dir is not None:
-        train_cfg.cache_dir = args.cache_dir
-    if args.freq is not None:
-        train_cfg.freq = args.freq
-    if args.device is not None:
-        train_cfg.device = args.device
-    if args.jobs_per_gpu is not None:
-        train_cfg.jobs_per_gpu = args.jobs_per_gpu
-    if args.T is not None:
-        train_cfg.T = args.T
-    if args.L is not None:
-        train_cfg.L = args.L
-    if args.week_bar_days is not None:
-        train_cfg.week_bar_days = args.week_bar_days
-    if args.half_life is not None:
-        train_cfg.half_life = args.half_life
-    if args.feature_nan_tolerance is not None:
-        train_cfg.feature_nan_tolerance = args.feature_nan_tolerance
-    if args.x_preprocess is not None:
-        train_cfg.x_preprocess = args.x_preprocess
-    if args.log_turnover is not None:
-        train_cfg.log_turnover = args.log_turnover
-    if args.frozen_end is not None:
-        train_cfg.frozen_end = args.frozen_end
-    if args.frozen_mad_n is not None:
-        train_cfg.frozen_mad_n = args.frozen_mad_n
-    if args.num_workers is not None:
-        train_cfg.num_workers = args.num_workers
-    if args.loss_type is not None:
-        train_cfg.loss_type = args.loss_type
-    if args.mse_standardize_alpha is not None:
-        train_cfg.mse_standardize_alpha = args.mse_standardize_alpha
-    if args.epochs is not None:
-        train_cfg.epochs = args.epochs
-    if args.patience is not None:
-        train_cfg.patience = args.patience
-    if args.batch_days is not None:
-        train_cfg.batch_days = args.batch_days
-    if args.lr is not None:
-        train_cfg.lr = args.lr
-    if args.lr_schedule is not None:
-        train_cfg.lr_schedule = args.lr_schedule
-    if args.weight_decay is not None:
-        train_cfg.weight_decay = args.weight_decay
-    if args.grad_clip is not None:
-        train_cfg.grad_clip = args.grad_clip
-    if args.grad_clip_mode is not None:
-        train_cfg.grad_clip_mode = args.grad_clip_mode
-    if args.purge_days is not None:
-        train_cfg.purge_days = args.purge_days
+    years = list(range(int(train_cfg.test_start_year), int(train_cfg.test_end_year) + 1))
 
-    dataset_version, _, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
+    _, _, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
+    dataset_version = FREQ_DATASET_VERSION[train_cfg.freq]
     seq_len = train_cfg.resolved_seq_len()
     cache = ensure_feature_cache(
         dataset_dir=train_cfg.dataset_dir,
@@ -432,15 +338,22 @@ def main() -> None:
         _check_frozen_leakage(dates, day_splits[1], day_splits[2], year, train_cfg)
         planned_splits.append((year, day_splits))
 
-    out_dir = Path(train_cfg.output_dir) / train_cfg.freq
+    out_dir = Path(train_cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    result_dir = result
+    result_dir.mkdir(parents=True, exist_ok=True)
     save_model_experiment_config(
-        out_dir / "rolling_config.json",
+        out_dir / "config.json",
         model_cfg=model_cfg,
         train_cfg=train_cfg,
         dataset_version=dataset_version,
         run_dir=out_dir,
-        split_info={"mode": "rolling_yearly", "years": years, "purge_days": int(train_cfg.purge_days)},
+        split_info={
+            "mode": "yearly",
+            "period_origin": int(train_cfg.period_origin),
+            "years": years,
+            "purge_days": int(train_cfg.purge_days),
+        },
     )
 
     pieces = []
@@ -452,17 +365,38 @@ def main() -> None:
             out_dir=out_dir,
             year=year,
             day_splits=day_splits,
-            overwrite=args.overwrite,
+            overwrite=False,
         )
-        year_avg = average_seed_factors(factor_paths)
-        _write_parquet_atomic(year_avg, out_dir / f"y{year}_ens.parquet")
+        period = period_name(year, train_cfg.period_origin)
+        year_avg = factors_to_wide(average_seed_factors(factor_paths))
+        period_dir = result_dir / period
+        period_dir.mkdir(parents=True, exist_ok=True)
+        _write_parquet_atomic(year_avg, period_dir / "ens.parquet", index=True)
         pieces.append(year_avg)
-        print(f"year {year} days {year_avg.tradeDate.nunique()} rows {len(year_avg)}", flush=True)
+        print(
+            f"{period} year {year} days {year_avg.shape[0]} stocks {year_avg.shape[1]}",
+            flush=True,
+        )
 
-    all_factors = pd.concat(pieces, ignore_index=True)
-    dest = out_dir / "rolling_factors.parquet"
-    _write_parquet_atomic(all_factors, dest)
-    print(f"saved {dest} days {all_factors.tradeDate.nunique()} rows {len(all_factors)}", flush=True)
+    saved = sorted(
+        result_dir.glob("P*/ens.parquet"),
+        key=lambda path: int(path.parent.name[1:]),
+    )
+    frames = [pd.read_parquet(path) for path in saved] or pieces
+    all_factors = pd.concat(frames, axis=0).sort_index()
+    dest = result_dir / "factors.parquet"
+    _write_parquet_atomic(all_factors, dest, index=True)
+    print(
+        f"saved {dest} days {all_factors.shape[0]} stocks {all_factors.shape[1]}",
+        flush=True,
+    )
+
+
+def main() -> None:
+    ensure_panel()
+    for freq in FREQS:
+        print(f"按年滚动 freq={freq}", flush=True)
+        roll(freq)
 
 
 if __name__ == "__main__":

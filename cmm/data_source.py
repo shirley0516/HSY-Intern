@@ -138,15 +138,43 @@ def align_stock_dates(di: np.ndarray, panel_dates: np.ndarray) -> tuple[np.ndarr
     return pos[hit], np.flatnonzero(hit)
 
 
+_MINUTE_PREFIX = "LX_STK_BASIC_1MIN_"
+
+
+def minute_archive_year(path: str | Path) -> Optional[str]:
+    """从 `LX_STK_BASIC_1MIN_2016.tar` 或 `.tar.gz` 取出四位年份。"""
+    name = Path(path).name
+    if not name.startswith(_MINUTE_PREFIX):
+        return None
+    if name.endswith(".tar.gz"):
+        year = name[len(_MINUTE_PREFIX) : -len(".tar.gz")]
+    elif name.endswith(".tar"):
+        year = name[len(_MINUTE_PREFIX) : -len(".tar")]
+    else:
+        return None
+    if len(year) == 4 and year.isdigit():
+        return year
+    return None
+
+
 def minute_year_archives(root: str | Path) -> List[Path]:
-    """离线库根目录下的 1 分钟年包，按年份升序。"""
-    return sorted(Path(root).glob("LX_STK_BASIC_1MIN_*.tar.gz"))
+    """离线库根目录下的 1 分钟年包，按年份升序。`.tar` 和 `.tar.gz` 都认，同一年两份都在时用 `.tar.gz`。"""
+    found: dict[str, Path] = {}
+    base = Path(root)
+    for path in list(base.glob(f"{_MINUTE_PREFIX}*.tar.gz")) + list(base.glob(f"{_MINUTE_PREFIX}*.tar")):
+        year = minute_archive_year(path)
+        if year is None:
+            continue
+        previous = found.get(year)
+        if previous is None or path.name.endswith(".tar.gz"):
+            found[year] = path
+    return [found[year] for year in sorted(found)]
 
 
 def read_minute_frame(archive: str | Path, day: str, ticker: str) -> pd.DataFrame:
     """从年包里读出一只股票一天的 1 分钟线。"""
     target = f"{day}/{ticker}.fth"
-    with tarfile.open(archive, "r:gz") as tf:
+    with tarfile.open(archive, "r:*") as tf:
         for member in tf:
             if member.isfile() and member.name.endswith(target):
                 return pd.read_feather(io.BytesIO(tf.extractfile(member).read()))
@@ -158,7 +186,7 @@ def iter_minute_frames(
     keep: Optional[Callable[[str, str], bool]] = None,
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
     """按包内顺序交出 (交易日, 6位代码, 1分钟表)。提供 keep 时跳过不需要的文件。"""
-    with tarfile.open(archive, "r:gz") as tf:
+    with tarfile.open(archive, "r:*") as tf:
         for member in tf:
             if not member.isfile() or not member.name.endswith(".fth"):
                 continue

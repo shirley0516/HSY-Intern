@@ -15,7 +15,6 @@ from torch.utils.data import Dataset
 from cmm.config import (
     DEFAULT_FEATURE_NAN_TOLERANCE,
     DEFAULT_SEQ_LEN,
-    DatasetConfig,
     FreqType,
     XPreprocess,
 )
@@ -48,12 +47,7 @@ def load_panel_meta(dataset_dir: str | Path) -> Dict[str, Any]:
 
 
 def read_dataset_version(dataset_dir: str | Path) -> str:
-    base = Path(dataset_dir)
-    cfg_path = base / "config.json"
-    if cfg_path.is_file():
-        return str(DatasetConfig.from_json(cfg_path).dataset_version)
-    meta = load_panel_meta(base)
-    return str(meta["dataset_version"])
+    return str(load_panel_meta(dataset_dir)["dataset_version"])
 
 
 def feature_cache_spec(

@@ -17,6 +17,18 @@ DEFAULT_SEQ_LEN = {
     "ms": 40,    # 40 half-hour bars (5 trading days * 8 bars/day)
 }
 
+# 日频 D1、周频 D2、半小时 D3。行情面板只有一份，特征缓存按这个版本分开。
+FREQ_DATASET_VERSION: Dict[FreqType, str] = {
+    "day": "1",
+    "week": "2",
+    "ms": "3",
+}
+
+
+def experiment_model_tag(freq: FreqType, model_version: str) -> str:
+    """权重文件名。日频 cmm-d1-t1，周频 cmm-d2-t1，半小时 cmm-d3-t1。"""
+    return f"cmm-d{FREQ_DATASET_VERSION[freq]}-t{model_version}"
+
 DEFAULT_SEEDS: Tuple[int, ...] = (3407, 0, 42, 1, 2, 1234)
 DEFAULT_FEATURE_NAN_TOLERANCE: int = 2
 
@@ -45,6 +57,7 @@ class DatasetConfig:
     """Configuration for building the compact panel dataset under `dataset/`."""
 
     dataset_version: str = "1"
+    freq: FreqType = "day"
     dataset_dir: str = "dataset"
     offline_root: str = ""
     pool_path: str = "LX_STK_POOL_BASIC/advanceWholeMarketNew.parquet"
@@ -136,6 +149,10 @@ class TrainConfig:
     train_ratio: float = 0.6
     val_ratio: float = 0.2
     purge_days: int = 11
+    # 样本外年份。2017 是 P1，2018 是 P2，之后顺延。已完成的期再跑会跳过。
+    test_start_year: int = 2017
+    test_end_year: int = 2026
+    period_origin: int = 2017
 
     # Optimization (confirmed optimal defaults from controlled ablation)
     loss_type: LossType = "neg_ic"
@@ -167,6 +184,56 @@ class TrainConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TrainConfig":
         return _from_dict(cls, data)
+
+
+def version_dir_name(prefix: str, version: str) -> str:
+    """把版本号写成目录名。`1` 和 `D1` 都变成 `D1`。"""
+    text = str(version).strip()
+    head = prefix.upper()
+    if len(text) >= 2 and text[0].upper() == head and text[1:].isdigit():
+        return head + text[1:]
+    return f"{head}{text}"
+
+
+def cmm_artifact_dirs(
+    project_root: str | Path,
+    dataset_version: str,
+    model_version: str,
+    family: str = "cmm",
+    family_version: str = "1",
+) -> Tuple[Path, Path, Path]:
+    """行情面板只有 dataset/family 这一份。模型和结果用 CMM1_D1_T1 区分频率。
+
+    项目根目录叫什么都可以。配置放在对应目录旁边。
+    """
+    root = Path(project_root)
+    tag = (
+        f"{family.upper()}{family_version}"
+        f"_{version_dir_name('D', dataset_version)}"
+        f"_{version_dir_name('T', model_version)}"
+    )
+    return (
+        root / "dataset" / family,
+        root / "model" / family / tag,
+        root / "result" / family / tag,
+    )
+
+
+def period_name(year: int, origin: int = 2017) -> str:
+    """样本外年份对应的期次。2017 是 P1，不随本次只训哪几年而改号。"""
+    year = int(year)
+    origin = int(origin)
+    if year < origin:
+        raise ValueError(f"样本外年份 {year} 早于 P1 的起点 {origin}")
+    return f"P{year - origin + 1}"
+
+
+def frequency_cache_dir(
+    panel_dir: str | Path,
+    dataset_version: str,
+) -> Path:
+    """日频、周频、半小时的特征缓存目录：面板下的 D1、D2、D3。"""
+    return Path(panel_dir) / version_dir_name("D", dataset_version)
 
 
 def load_model_experiment_config(path: str | Path) -> Tuple[ModelConfig, TrainConfig]:

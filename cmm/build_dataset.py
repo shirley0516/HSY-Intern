@@ -14,6 +14,7 @@ from cmm.data_source import (
     align_stock_dates,
     apply_half_hour_adjust,
     iter_minute_frames,
+    minute_archive_year,
     minute_year_archives,
     offline_stock_codes,
     offline_trade_dates,
@@ -180,7 +181,6 @@ def write_meta(
     valid_mask: np.ndarray,
     ms_valid: np.ndarray,
 ) -> Dict[str, object]:
-    cfg.save_json(out_dir / "config.json")
     meta: Dict[str, object] = {
         "format": "cmm_panel_v2",
         "dataset_version": str(cfg.dataset_version),
@@ -456,7 +456,7 @@ def _step_minutes(
     archives = [
         p
         for p in minute_year_archives(job.cfg.offline_root)
-        if p.name[len("LX_STK_BASIC_1MIN_") : -len(".tar.gz")] in years_needed
+        if minute_archive_year(p) in years_needed
     ]
     if not archives:
         raise FileNotFoundError(
@@ -476,7 +476,7 @@ def _step_minutes(
         return i is not None and j is not None and bool(is_open_arr[i, j])
 
     for archive in archives:
-        year = archive.name[len("LX_STK_BASIC_1MIN_") : -len(".tar.gz")]
+        year = minute_archive_year(archive)
         if year in done:
             continue
         print(f"[ms] {archive.name}", flush=True)

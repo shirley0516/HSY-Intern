@@ -18,9 +18,11 @@ import torch
 from torch.utils.data import DataLoader
 
 from cmm.config import (
+    FREQ_DATASET_VERSION,
     FreqType,
     ModelConfig,
     TrainConfig,
+    experiment_model_tag,
     save_model_experiment_config,
 )
 from cmm.dataset import (
@@ -89,12 +91,11 @@ def _validate_model_and_data(
 
 def _resolve_seed_run_dir(
     output_dir: str | Path,
-    freq: str,
     model_tag: str,
     seed: int,
     run_name: Optional[str],
 ) -> Path:
-    parent = Path(output_dir) / freq
+    parent = Path(output_dir)
     if run_name:
         run_dir = parent / run_name
     else:
@@ -111,12 +112,11 @@ def _resolve_seed_run_dir(
 
 def _allocate_ensemble_dirs(
     output_dir: str | Path,
-    freq: str,
     model_tag: str,
     seeds: Sequence[int],
     run_name: Optional[str],
 ) -> Tuple[List[Path], Path]:
-    parent = Path(output_dir) / freq
+    parent = Path(output_dir)
     if run_name:
         seed_dirs = [parent / f"{run_name}_s{s}" for s in seeds]
         ens_dir = parent / f"{run_name}_ens"
@@ -430,8 +430,9 @@ def train_and_evaluate(
     set_seed(train_cfg.seed)
     seq_len = train_cfg.resolved_seq_len()
 
-    dataset_version, model_version, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
-    model_tag = f"cmm-d{dataset_version}-t{model_version}"
+    _, model_version, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
+    dataset_version = FREQ_DATASET_VERSION[train_cfg.freq]
+    model_tag = experiment_model_tag(train_cfg.freq, model_version)
 
     if day_splits is None:
         train_ds, val_ds, test_ds, resolved_cache = make_day_splits(
@@ -465,7 +466,6 @@ def train_and_evaluate(
     else:
         out_dir = _resolve_seed_run_dir(
             output_dir=train_cfg.output_dir,
-            freq=train_cfg.freq,
             model_tag=model_tag,
             seed=train_cfg.seed,
             run_name=train_cfg.run_name,
@@ -769,6 +769,25 @@ def average_seed_factors(factor_paths: Sequence[str | Path]) -> pd.DataFrame:
     )
 
 
+def factors_to_wide(factors: pd.DataFrame) -> pd.DataFrame:
+    """日期 × 通联 secID 的因子宽表。index 为 int YYYYMMDD，缺样本为 NaN。"""
+    dates = (
+        factors["tradeDate"]
+        .astype(str)
+        .str.replace("-", "", regex=False)
+        .str.slice(0, 8)
+        .astype("int64")
+    )
+    wide = factors.assign(tradeDate=dates).pivot(
+        index="tradeDate", columns="secID", values="alpha"
+    )
+    wide = wide.sort_index()
+    wide = wide.reindex(columns=sorted(wide.columns.astype(str)))
+    wide.index.name = "tradeDate"
+    wide.columns.name = "secID"
+    return wide
+
+
 def evaluate_factor_frame(factors_df: pd.DataFrame) -> EvaluationSummary:
     """Compute cross-sectional IC / RankIC summary from a `(tradeDate, secID, alpha, y_label)` table."""
     alphas: List[np.ndarray] = []
@@ -794,8 +813,9 @@ def train_ensemble(
     - 多卡 CUDA 环境下通过 `spawn` 子进程按 `i % n_gpus` 绑卡并发，默认每卡 1 进程（4 卡时 4+2），
       `jobs_per_gpu=2` 时 6 进程同时运行；无 CUDA 时串行执行，不使用 DataParallel。
     """
-    dataset_version, model_version, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
-    model_tag = f"cmm-d{dataset_version}-t{model_version}"
+    _, model_version, model_cfg = _validate_model_and_data(model_cfg, train_cfg)
+    dataset_version = FREQ_DATASET_VERSION[train_cfg.freq]
+    model_tag = experiment_model_tag(train_cfg.freq, model_version)
     seq_len = train_cfg.resolved_seq_len()
 
     tasks = plan_seed_schedule(
@@ -814,7 +834,6 @@ def train_ensemble(
 
     seed_dirs, ens_dir = _allocate_ensemble_dirs(
         output_dir=train_cfg.output_dir,
-        freq=train_cfg.freq,
         model_tag=model_tag,
         seeds=[t.seed for t in tasks],
         run_name=train_cfg.run_name,
@@ -954,7 +973,7 @@ def train_ensemble(
         factor_paths = [Path(str(res["factors_file"])) for res in seed_results]
         ens_factors_df = average_seed_factors(factor_paths)
         ens_factors_tmp = ens_factors_path.with_name(f"{ens_factors_path.name}.tmp.{os.getpid()}")
-        ens_factors_df.to_parquet(ens_factors_tmp, index=False)
+        factors_to_wide(ens_factors_df).to_parquet(ens_factors_tmp, index=True)
         os.replace(ens_factors_tmp, ens_factors_path)
 
         ens_summary = evaluate_factor_frame(ens_factors_df)

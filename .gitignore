@@ -1,5 +1,12 @@
 other
-dataset/
+dataset/*
+!dataset/cmm/
+dataset/cmm/*
+!dataset/cmm/D1.json
+!dataset/cmm/D2.json
+!dataset/cmm/D3.json
+model/cmm/*/
+result/
 dataset_smoke/
 tests/
 data/
