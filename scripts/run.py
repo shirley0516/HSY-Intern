@@ -124,8 +124,8 @@ def _check_resume_compatibility(
             saved_freq = saved_train.get("freq", train_cfg.freq)
             got = DEFAULT_SEQ_LEN.get(saved_freq, got) if got is None else got
         elif k == "log_turnover":
-            exp = True if exp is None else bool(exp)
-            got = True if got is None else bool(got)
+            exp = False if exp is None else bool(exp)
+            got = False if got is None else bool(got)
         if _normalize_val(got) != _normalize_val(exp):
             diffs.append(f"train.{k}: saved={got!r} != current={exp!r}")
 

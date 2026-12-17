@@ -138,7 +138,8 @@ class TrainConfig:
     # cross_section: 当日截面 MAD/分位数去极值 + 标准化（与日期无关的通用库默认值）。
     # frozen_2016: frozen_end 前整张面板中位数 ± frozen_mad_n 倍原始离差，之后固定（实盘日/周频最优）。
     x_preprocess: XPreprocess = "cross_section"
-    log_turnover: bool = True
+    # 换手率保持原值。True 会在建缓存时拒绝，避免沿用旧的对数换手。
+    log_turnover: bool = False
     frozen_end: str = "20160101"
     frozen_mad_n: float = 7.0
     min_stocks_per_day: int = 30
@@ -176,7 +177,7 @@ class TrainConfig:
         return DEFAULT_SEQ_LEN[self.freq]
 
     def resolved_log_turnover(self) -> bool:
-        return True if self.log_turnover is None else bool(self.log_turnover)
+        return False if self.log_turnover is None else bool(self.log_turnover)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

@@ -309,38 +309,30 @@ def apply_frozen_mad(
 
 def normalize_kline_window(
     kline: np.ndarray,
+    ref_close: np.ndarray,
     eps: float = 1e-8,
-    log_turnover: bool = True,
 ) -> np.ndarray:
-    """Vectorized OHLC + VWAP price normalization within each stock's window.
+    """Divide the five price columns by the decision-day adjusted close.
+
+    Turnover stays on its original scale. A missing or non-positive reference
+    close marks that stock's prices as non-finite so the caller drops the row.
 
     Args:
-        kline: shape (N, L, 6) with feature order [high, open, low, close, vwap, turnover].
-
-    Returns:
-        Normalized array of shape (N, L, 6), float64 (NaNs preserved for downstream fill).
+        kline: shape (N, L, 6), order [high, open, low, close, vwap, turnover].
+        ref_close: shape (N,) adjusted close on the decision day.
     """
     out = np.asarray(kline, dtype=np.float64).copy()
-    N, L, _ = out.shape
-    close_seq = out[:, :, 3]  # (N, L)
-    valid_close = np.isfinite(close_seq) & (close_seq > eps)
-    has_ref = np.any(valid_close, axis=1)
-
-    # Last finite positive close per stock
-    rev_idx = np.argmax(valid_close[:, ::-1], axis=1)
-    last_idx = L - 1 - rev_idx
-    ref = close_seq[np.arange(N), last_idx]
-
-    price = out[:, :, :5]
-    safe_ref = np.where(has_ref, ref, 1.0)[:, None, None]
-    out[:, :, :5] = np.where(has_ref[:, None, None], price / safe_ref - 1.0, np.nan)
-
+    if out.ndim != 3 or out.shape[-1] < 6:
+        raise ValueError(f"kline 需为 (N, L, 6)，得到 shape={out.shape}")
+    ref = np.asarray(ref_close, dtype=np.float64).reshape(-1)
+    if ref.shape[0] != out.shape[0]:
+        raise ValueError(f"ref_close 长度需为 {out.shape[0]}，得到 {ref.shape[0]}")
+    ok = np.isfinite(ref) & (ref > eps)
+    safe = np.where(ok, ref, 1.0)
+    out[:, :, :5] = np.where(ok[:, None, None], out[:, :, :5] / safe[:, None, None], np.nan)
     turnover = out[:, :, 5]
     valid_to = np.isfinite(turnover) & (turnover >= 0.0)
-    if log_turnover:
-        out[:, :, 5] = np.where(valid_to, np.log1p(np.where(valid_to, turnover, 0.0)), np.nan)
-    else:
-        out[:, :, 5] = np.where(valid_to, turnover, np.nan)
+    out[:, :, 5] = np.where(valid_to, turnover, np.nan)
     return out
 
 

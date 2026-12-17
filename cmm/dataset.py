@@ -27,7 +27,7 @@ from cmm.preprocess import (
     preprocess_cross_section_matrix,
 )
 
-_CACHE_FORMAT_VERSION = "cmm_x_cache_v1"
+_CACHE_FORMAT_VERSION = "cmm_x_cache_v2"
 _X_DTYPE = "<f4"
 
 
@@ -76,7 +76,8 @@ def feature_cache_spec(
     seq_len = DEFAULT_SEQ_LEN[freq] if L is None else int(L)
     if seq_len <= 0:
         raise ValueError(f"窗口长度 L 必须 > 0，得到 {seq_len}")
-    eff_log_turnover = True if log_turnover is None else bool(log_turnover)
+    if log_turnover:
+        raise ValueError("换手率保持原值，log_turnover 不能为 True")
     spec: Dict[str, Any] = {
         "cache_format": _CACHE_FORMAT_VERSION,
         "dataset_version": read_dataset_version(dataset_dir),
@@ -91,15 +92,12 @@ def feature_cache_spec(
     }
     if x_preprocess == "frozen_2016":
         spec["x_preprocess"] = "frozen_2016"
-        spec["log_turnover"] = eff_log_turnover
         spec["frozen_end"] = str(frozen_end)
         spec["frozen_mad_n"] = float(frozen_mad_n)
     else:
         spec["winsorize_method"] = str(winsorize_method)
         spec["mad_n"] = float(mad_n)
         spec["quantile_limits"] = [float(quantile_limits[0]), float(quantile_limits[1])]
-        if not eff_log_turnover:
-            spec["log_turnover"] = False
     return spec
 
 
@@ -255,6 +253,7 @@ def _build_feature_cache(
                 f"缺少 freq='ms' 所需的半小时线面板 ({bar30m_path.name} / {ms_valid_path.name})，"
                 "构建 dataset 时可能启用了 --skip-minutes，请重新构建完整面板后再训练 ms"
             )
+        daily = np.load(base / "daily.npy", mmap_mode="r")
         bar30m = np.load(bar30m_path, mmap_mode="r")
         ms_valid = np.load(ms_valid_path)
         days_needed = (seq_len + bars_per_day - 1) // bars_per_day
@@ -262,7 +261,8 @@ def _build_feature_cache(
     else:
         raise ValueError(f"Unsupported freq: {freq}")
 
-    eff_log_turnover = True if log_turnover is None else bool(log_turnover)
+    if log_turnover:
+        raise ValueError("换手率保持原值，log_turnover 不能为 True")
 
     def _prepare(t: int) -> Optional[Dict[str, Any]]:
         if t < x_start:
@@ -302,7 +302,9 @@ def _build_feature_cache(
         dropped = n_cand - len(kept_idx)
         if len(kept_idx) < 2:
             return {"n_cand": n_cand, "dropped": dropped, "kept_idx": None, "x_norm": None}
-        x_norm = normalize_kline_window(x_filled, log_turnover=eff_log_turnover)
+        assert daily is not None
+        ref_close = np.asarray(daily[t, kept_idx, 3], dtype=np.float64)
+        x_norm = normalize_kline_window(x_filled, ref_close)
         norm_ok = np.isfinite(x_norm).all(axis=(1, 2))
         if not bool(norm_ok.all()):
             dropped += int((~norm_ok).sum())
@@ -316,7 +318,7 @@ def _build_feature_cache(
     if x_preprocess == "frozen_2016":
         chunks: List[np.ndarray] = []
         print(
-            f"估计 {frozen_end} 前冻结统计量: freq={freq}, log_turnover={eff_log_turnover}, n_mad={frozen_mad_n}",
+            f"估计 {frozen_end} 前冻结统计量: freq={freq}, n_mad={frozen_mad_n}",
             flush=True,
         )
         for t, date in enumerate(dates):
@@ -448,7 +450,7 @@ def ensure_feature_cache(
     仅读取 `dataset_dir` 下的面板 `.npy`（不读 `chunks/`），依次执行：
       1) 按频率切片 / 聚合 K 线
       2) 按股缺失过滤与六列前向填充（`feature_nan_tolerance`）
-      3) 窗口内价格归一化（`normalize_kline_window`）
+      3) 五个价格列除以决策日复权收盘价，换手率保持原值（`normalize_kline_window`）
       4) 截面去极值 + z-score 标准化（`cross_section`）或冻结面板统计量（`frozen_2016`），均不静默填 0
 
     按天拼接落盘至 `<cache_root>/<cache_key>/`（带文件锁避免并发冷缓存重复计算）：
