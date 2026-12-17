@@ -16,19 +16,19 @@ $$
 \begin{aligned}
 hidden &= GRU(x)\\
 s_{mom} &= Linear_1(hidden)\\
-s_{rev} &= Linear_2(hidden)\\
+s_{\mathrm{rev}} &= Linear_2(hidden)\\
 gate(t) &= Sigmoid(Linear_3(hidden))
 \end{aligned}
 $$
 
-$hidden$ 取 GRU 最后一步隐藏状态：$s_{mom}$、$s_{rev}$ 为标量，在过去 $T$ 个交易日内共享；$gate(t)$ 经线性层映射到 $T$ 维后逐维做 sigmoid。
+$hidden$ 取 GRU 最后一步隐藏状态：$s_{mom}$、$s_{\mathrm{rev}}$ 为标量，在过去 $T$ 个交易日内共享；$gate(t)$ 经线性层映射到 $T$ 维后逐维做 sigmoid。
 
 历史每日权重：
 
 $$
 \begin{aligned}
 w(t)=&\ gate(t)\cdot\sigma(s_{mom}\cdot r(t)+\lambda(t))\\
-&-(1-gate(t))\cdot\sigma(s_{rev}\cdot r(t)+\lambda(t))
+&-(1-gate(t))\cdot\sigma(s_{\mathrm{rev}}\cdot r(t)+\lambda(t))
 \end{aligned}
 $$
 
@@ -41,8 +41,8 @@ $\lambda(t)$ 是时间半衰系数，$t$ 越大 $\lambda(t)$ 越大。
 状态标量与权重设计的作用：
 
 - $gate(t)$ 接近 1 时第一项占优，当天偏向动量；接近 0 时第二项占优，当天偏向反转；$gate(t)\in(0,1)$ 配合正值权重输出可保证 $|w(t)|\le 1$。
-- $|s_{mom}|$、$|s_{rev}|$ 越大，权重越稀疏，个别交易日对未来收益率排序的影响越高。
-- $s_{mom}$、$s_{rev}$ 越接近 0，权重越接近时间半衰加权，退化为传统动量因子。
+- $|s_{mom}|$、$|s_{\mathrm{rev}}|$ 越大，权重越稀疏，个别交易日对未来收益率排序的影响越高。
+- $s_{mom}$、$s_{\mathrm{rev}}$ 越接近 0，权重越接近时间半衰加权，退化为传统动量因子。
 - 权重函数依赖 $r(t)$，使收益率波动更剧烈、信息含量更丰富的交易日获得更大权重关注。
 
 ## 面板落盘文件（`dataset/cmm/`）
