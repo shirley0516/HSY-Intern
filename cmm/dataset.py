@@ -17,6 +17,7 @@ from cmm.config import (
     DEFAULT_SEQ_LEN,
     FreqType,
     XPreprocess,
+    version_dir_name,
 )
 from cmm.preprocess import (
     apply_frozen_mad,
@@ -27,7 +28,6 @@ from cmm.preprocess import (
     preprocess_cross_section_matrix,
 )
 
-_CACHE_FORMAT_VERSION = "cmm_x_cache_v2"
 _X_DTYPE = "<f4"
 
 
@@ -79,7 +79,6 @@ def feature_cache_spec(
     if log_turnover:
         raise ValueError("换手率保持原值，log_turnover 不能为 True")
     spec: Dict[str, Any] = {
-        "cache_format": _CACHE_FORMAT_VERSION,
         "dataset_version": read_dataset_version(dataset_dir),
         "freq": str(freq),
         "L": seq_len,
@@ -200,18 +199,13 @@ def _cache_is_ready(target_dir: Path, expected_spec: Dict[str, Any]) -> bool:
         return False
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
-    if meta.get("spec") != expected_spec:
-        raise ValueError(
-            f"缓存目录 {target_dir} 的 meta.json spec 与当前配置不匹配"
-        )
-    return True
+    return meta.get("spec") == expected_spec
 
 
 def _build_feature_cache(
     base: Path,
     target_dir: Path,
     spec: Dict[str, Any],
-    key: str,
     freq: FreqType,
     week_bar_days: int,
     feature_nan_tolerance: int,
@@ -231,7 +225,10 @@ def _build_feature_cache(
     bars_per_day = int(meta["ms_bars_per_day"])
     seq_len = int(spec["L"])
 
-    valid_mask = np.load(base / "valid_mask.npy", mmap_mode="r")
+    valid_mask_path = target_dir / "valid_mask.npy"
+    if not valid_mask_path.is_file():
+        raise FileNotFoundError(f"缺少 {valid_mask_path}，请先按该数据集配置生成 r 和标签")
+    valid_mask = np.load(valid_mask_path, mmap_mode="r")
     daily: Optional[np.ndarray] = None
     daily_vol: Optional[np.ndarray] = None
     bar30m: Optional[np.ndarray] = None
@@ -251,7 +248,7 @@ def _build_feature_cache(
         if not bar30m_path.is_file() or not ms_valid_path.is_file():
             raise FileNotFoundError(
                 f"缺少 freq='ms' 所需的半小时线面板 ({bar30m_path.name} / {ms_valid_path.name})，"
-                "构建 dataset 时可能启用了 --skip-minutes，请重新构建完整面板后再训练 ms"
+                "请重新构建包含分钟线的行情面板后再训练半小时"
             )
         daily = np.load(base / "daily.npy", mmap_mode="r")
         bar30m = np.load(bar30m_path, mmap_mode="r")
@@ -413,16 +410,26 @@ def _build_feature_cache(
     _save_npy_atomic(target_dir / "stock_idx.npy", np.concatenate(stock_idx_chunks))
     _save_npy_atomic(target_dir / "day_offsets.npy", day_offsets)
 
-    cache_meta = {
-        "cache_key": key,
-        "spec": spec,
-        "x_shape": [int(total_rows), int(seq_len), int(n_features)],
-        "x_dtype": _X_DTYPE,
-        "total_rows": int(total_rows),
-        "cached_days": int(cached_days),
-        "total_candidates": int(total_candidates),
-        "dropped_samples": int(dropped_samples),
-    }
+    meta_path = target_dir / "meta.json"
+    cache_meta: Dict[str, Any] = {}
+    if meta_path.is_file():
+        with open(meta_path, "r", encoding="utf-8") as fm:
+            cache_meta = json.load(fm)
+    cache_meta.update(
+        {
+            "spec": spec,
+            "x_shape": [int(total_rows), int(seq_len), int(n_features)],
+            "x_dtype": _X_DTYPE,
+            "total_rows": int(total_rows),
+            "cached_days": int(cached_days),
+            "total_candidates": int(total_candidates),
+            "dropped_samples": int(dropped_samples),
+        }
+    )
+    if spec.get("x_preprocess") != "frozen_2016":
+        stale_stats = target_dir / "frozen_stats.npz"
+        if stale_stats.is_file():
+            stale_stats.unlink()
     meta_tmp = target_dir / f"meta.json.tmp.{os.getpid()}"
     with open(meta_tmp, "w", encoding="utf-8") as fm:
         json.dump(cache_meta, fm, ensure_ascii=False, indent=2)
@@ -444,20 +451,19 @@ def ensure_feature_cache(
     frozen_end: str = "20160101",
     frozen_mad_n: float = 7.0,
     cache_dir: Optional[str | Path] = None,
+    dataset_version: Optional[str] = None,
 ) -> Path:
-    """构建（仅一次）或复用按频率缓存的预处理特征 `x`（唯一建缓存入口）。
+    """构建或复用一个数据集目录里的预处理特征 `x`。
 
-    仅读取 `dataset_dir` 下的面板 `.npy`（不读 `chunks/`），依次执行：
+    行情 K 线从 `dataset_dir` 读取。`r_cs.npy`、`y_label.npy`、`valid_mask.npy`
+    和 `x.bin` 都放在该数据集目录（默认 `dataset_dir/D{n}`，或显式 `cache_dir`）。
+    `meta.json` 里的 spec 与当前参数不一致时，在原地重算 `x`。
+
+    依次执行：
       1) 按频率切片 / 聚合 K 线
       2) 按股缺失过滤与六列前向填充（`feature_nan_tolerance`）
-      3) 五个价格列除以决策日复权收盘价，换手率保持原值（`normalize_kline_window`）
-      4) 截面去极值 + z-score 标准化（`cross_section`）或冻结面板统计量（`frozen_2016`），均不静默填 0
-
-    按天拼接落盘至 `<cache_root>/<cache_key>/`（带文件锁避免并发冷缓存重复计算）：
-      - `x.bin`           : 原始 `float32` 流式拼接数组，shape 记在 `meta.json`，读取用 `np.memmap`
-      - `stock_idx.npy`   : `(total_rows,)` `int32`，对应面板股票行号
-      - `day_offsets.npy` : `(D + 1,)` `int64`，按交易日下标 `t` 索引的前缀和偏移
-      - `meta.json`       : spec、shape 与统计信息（最后原子替换写入）
+      3) 五个价格列除以决策日复权收盘价，换手率保持原值
+      4) 截面去极值 + z-score，或冻结面板统计量，均不静默填 0
     """
     base = Path(dataset_dir)
     spec = feature_cache_spec(
@@ -474,15 +480,15 @@ def ensure_feature_cache(
         frozen_end=frozen_end,
         frozen_mad_n=frozen_mad_n,
     )
-    key = feature_cache_key(spec)
-    cache_root = Path(cache_dir) if cache_dir is not None else base / "cache"
-    target_dir = cache_root / key
+    version = dataset_version if dataset_version is not None else spec["dataset_version"]
+    spec["dataset_version"] = str(version)
+    target_dir = Path(cache_dir) if cache_dir is not None else base / version_dir_name("D", str(version))
 
     if _cache_is_ready(target_dir, spec):
         return target_dir
 
-    cache_root.mkdir(parents=True, exist_ok=True)
-    lock_path = cache_root / f".{key}.lock"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = target_dir / ".build.lock"
     with open(lock_path, "w", encoding="utf-8") as lock_f:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         if not _cache_is_ready(target_dir, spec):
@@ -490,7 +496,6 @@ def ensure_feature_cache(
                 base=base,
                 target_dir=target_dir,
                 spec=spec,
-                key=key,
                 freq=freq,
                 week_bar_days=week_bar_days,
                 feature_nan_tolerance=feature_nan_tolerance,
@@ -564,7 +569,7 @@ def split_indices_by_time(
 class CMMPanelDataset(Dataset):
     """按交易日读取按天拼接的特征缓存，并按缓存股票行号从 `r_cs.npy`/`y_label.npy` 切片。
 
-    仅接收由 `ensure_feature_cache` 建好的缓存目录，不重复构建缓存，不读 `chunks/`。
+    仅接收由 `ensure_feature_cache` 建好的数据集目录，不重复构建特征。
     """
 
     def __init__(
@@ -624,8 +629,8 @@ class CMMPanelDataset(Dataset):
             ).reshape(self._x_shape)
         self._stock_idx = np.load(self.cache_path / "stock_idx.npy", mmap_mode=mode)
         self._day_offsets = np.load(self.cache_path / "day_offsets.npy")
-        self._r_cs = np.load(self.base_dir / "r_cs.npy", mmap_mode=mode)
-        self._y_label = np.load(self.base_dir / "y_label.npy", mmap_mode=mode)
+        self._r_cs = np.load(self.cache_path / "r_cs.npy", mmap_mode=mode)
+        self._y_label = np.load(self.cache_path / "y_label.npy", mmap_mode=mode)
 
     def __len__(self) -> int:
         return len(self.day_indices)

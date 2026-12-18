@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from cmm.config import DatasetConfig
+from cmm.config import DatasetConfig, version_dir_name
 from cmm.data_source import (
     aggregate_half_hour,
     align_stock_dates,
@@ -117,21 +117,27 @@ def compute_r_and_labels(
 
 _LOCKED_SPEC_KEYS = (
     "begin_date",
-    "label_start",
-    "label_end",
-    "neutralize_label",
-    "winsorize_method",
-    "mad_n",
-    "quantile_limits",
     "min_stocks_per_day",
     "pool_path",
 )
+
+_LABEL_FILES = ("r_cs.npy", "y_label.npy", "valid_mask.npy")
 
 
 def _spec(cfg: DatasetConfig, begin_date: str, end_date: str) -> Dict[str, Any]:
     return {
         "begin_date": str(begin_date),
         "end_date": str(end_date),
+        "min_stocks_per_day": int(cfg.min_stocks_per_day),
+        "pool_path": str(cfg.pool_path),
+        "offline_root": str(cfg.offline_root),
+    }
+
+
+def label_spec(cfg: DatasetConfig) -> Dict[str, Any]:
+    """Parameters that change r_cs, y_label and valid_mask."""
+    return {
+        "dataset_version": str(cfg.dataset_version),
         "label_start": int(cfg.label_start),
         "label_end": int(cfg.label_end),
         "neutralize_label": bool(cfg.neutralize_label),
@@ -140,8 +146,11 @@ def _spec(cfg: DatasetConfig, begin_date: str, end_date: str) -> Dict[str, Any]:
         "quantile_limits": [float(cfg.quantile_limits[0]), float(cfg.quantile_limits[1])],
         "min_stocks_per_day": int(cfg.min_stocks_per_day),
         "pool_path": str(cfg.pool_path),
-        "offline_root": str(cfg.offline_root),
     }
+
+
+def dataset_version_dir(panel_dir: str | Path, dataset_version: str) -> Path:
+    return Path(panel_dir) / version_dir_name("D", dataset_version)
 
 
 def _load_state(path: Path) -> Dict[str, Any]:
@@ -178,7 +187,6 @@ def write_meta(
     cfg: DatasetConfig,
     trade_dates: Sequence[str],
     sec_ids: Sequence[str],
-    valid_mask: np.ndarray,
     ms_valid: np.ndarray,
 ) -> Dict[str, object]:
     meta: Dict[str, object] = {
@@ -190,9 +198,6 @@ def write_meta(
         "n_dates": len(trade_dates),
         "n_stocks": len(sec_ids),
         "ms_bars_per_day": int(cfg.ms_bars_per_day),
-        "label_start": int(cfg.label_start),
-        "label_end": int(cfg.label_end),
-        "valid_days": int((np.asarray(valid_mask).sum(axis=1) >= cfg.min_stocks_per_day).sum()),
         "ms_valid_days": int(np.asarray(ms_valid, dtype=bool).sum()),
     }
     with (out_dir / "meta.json").open("w", encoding="utf-8") as f:
@@ -208,7 +213,6 @@ def _empty_state(spec: Dict[str, Any]) -> Dict[str, Any]:
             "stocks": None,
             "daily_filled": [],
             "industry_done": False,
-            "labels_done": False,
             "minute_years_done": [],
             "minutes_done": False,
         }
@@ -222,7 +226,6 @@ class _PanelJob:
 
     cfg: DatasetConfig
     out_dir: Path
-    chunk_dir: Path
     state_path: Path
     state: Dict[str, Any]
     trade_dates: List[str] = field(default_factory=list)
@@ -237,9 +240,8 @@ def _open_panel_job(cfg: DatasetConfig, begin_date: str, end_date: str) -> _Pane
         )
 
     out_dir = Path(cfg.dataset_dir)
-    chunk_dir = out_dir / "chunks"
-    chunk_dir.mkdir(parents=True, exist_ok=True)
-    state_path = chunk_dir / "state.json"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_path = out_dir / "state.json"
 
     spec = _spec(cfg, begin_date, end_date)
     state = _load_state(state_path)
@@ -271,7 +273,6 @@ def _open_panel_job(cfg: DatasetConfig, begin_date: str, end_date: str) -> _Pane
     return _PanelJob(
         cfg=cfg,
         out_dir=out_dir,
-        chunk_dir=chunk_dir,
         state_path=state_path,
         state=state,
     )
@@ -316,12 +317,8 @@ def _step_write_daily(job: _PanelJob, sec_ids: Sequence[str]) -> tuple:
     paths = {
         "daily": job.out_dir / "daily.npy",
         "daily_vol": job.out_dir / "daily_vol.npy",
-        "close_adj": job.chunk_dir / "close_adj.npy",
-        "pre_close_adj": job.chunk_dir / "pre_close_adj.npy",
-        "vol_n": job.chunk_dir / "vol_n.npy",
-        "adj_factor": job.chunk_dir / "adj_factor.npy",
-        "mcap": job.chunk_dir / "mcap.npy",
-        "is_open": job.chunk_dir / "is_open.npy",
+        "pre_close": job.out_dir / "pre_close.npy",
+        "mcap": job.out_dir / "mcap.npy",
     }
     if not all(p.is_file() for p in paths.values()):
         for p in paths.values():
@@ -332,12 +329,8 @@ def _step_write_daily(job: _PanelJob, sec_ids: Sequence[str]) -> tuple:
 
     daily = open_npy(paths["daily"], shape_ds + (6,), np.float32, np.nan)
     daily_vol = open_npy(paths["daily_vol"], shape_ds, np.float32, np.nan)
-    close_adj = open_npy(paths["close_adj"], shape_ds, np.float32, np.nan)
-    pre_close_adj = open_npy(paths["pre_close_adj"], shape_ds, np.float32, np.nan)
-    vol_n = open_npy(paths["vol_n"], shape_ds, np.float32, np.nan)
-    adj_factor = open_npy(paths["adj_factor"], shape_ds, np.float32, np.nan)
+    pre_close = open_npy(paths["pre_close"], shape_ds, np.float32, np.nan)
     mcap = open_npy(paths["mcap"], shape_ds, np.float32, np.nan)
-    is_open = open_npy(paths["is_open"], shape_ds, np.bool_, False)
 
     panel = np.array([int(day) for day in job.trade_dates], dtype=np.int32)
     filled = set(state["daily_filled"])
@@ -345,7 +338,7 @@ def _step_write_daily(job: _PanelJob, sec_ids: Sequence[str]) -> tuple:
     daily_root = Path(job.cfg.offline_root) / "LX_STK_BASIC_DAILY"
     n_stocks = len(sec_ids)
 
-    arrays = (daily, daily_vol, close_adj, pre_close_adj, vol_n, adj_factor, mcap, is_open)
+    arrays = (daily, daily_vol, pre_close, mcap)
 
     for j, code in enumerate(sec_ids):
         if code in filled:
@@ -354,9 +347,6 @@ def _step_write_daily(job: _PanelJob, sec_ids: Sequence[str]) -> tuple:
         rows, src = align_stock_dates(stock["di"], panel)
         if len(rows):
             open_mask = stock["is_open"][src]
-            close_adj[rows, j] = stock["close"][src]
-            is_open[rows, j] = open_mask
-
             open_rows = rows[open_mask]
             open_src = src[open_mask]
             if len(open_rows):
@@ -367,9 +357,7 @@ def _step_write_daily(job: _PanelJob, sec_ids: Sequence[str]) -> tuple:
                 daily[open_rows, j, 4] = stock["vwap"][open_src]
                 daily[open_rows, j, 5] = stock["turnover"][open_src]
                 daily_vol[open_rows, j] = stock["volume_adj"][open_src]
-                pre_close_adj[open_rows, j] = stock["pre_close"][open_src]
-                vol_n[open_rows, j] = stock["volume_raw"][open_src]
-                adj_factor[open_rows, j] = stock["adj_factor"][open_src]
+                pre_close[open_rows, j] = stock["pre_close"][open_src]
                 mcap[open_rows, j] = stock["mcap"][open_src]
 
         pending.append(code)
@@ -382,14 +370,14 @@ def _step_write_daily(job: _PanelJob, sec_ids: Sequence[str]) -> tuple:
             print(f"[daily] {len(filled)}/{n_stocks}", flush=True)
             pending = []
 
-    return daily, close_adj, pre_close_adj, vol_n, adj_factor, mcap, is_open
+    return daily, pre_close, mcap
 
 
 def _step_industry(job: _PanelJob, sec_ids: Sequence[str]) -> Optional[np.ndarray]:
     if not job.cfg.neutralize_label:
         return None
     state = job.state
-    path = job.chunk_dir / "industry.npy"
+    path = job.out_dir / "industry.npy"
     if state.get("industry_done") and path.is_file():
         return np.load(path)
     industry = shenwan_industry_codes(job.cfg.offline_root, job.trade_dates, sec_ids)
@@ -399,47 +387,99 @@ def _step_industry(job: _PanelJob, sec_ids: Sequence[str]) -> Optional[np.ndarra
     return industry
 
 
-def _step_labels(
-    job: _PanelJob,
-    close_adj: np.ndarray,
-    pre_close_adj: np.ndarray,
-    is_open: np.ndarray,
-    mcap: np.ndarray,
-    industry: Optional[np.ndarray],
-    sec_ids: Sequence[str],
-) -> np.ndarray:
-    state = job.state
-    label_files = ("r_cs.npy", "y_label.npy", "valid_mask.npy")
-    if state.get("labels_done") and all((job.out_dir / name).is_file() for name in label_files):
-        return np.load(job.out_dir / "valid_mask.npy", mmap_mode="r")
+def write_dataset_labels(panel_dir: str | Path, cfg: DatasetConfig) -> Path:
+    """Write r_cs, y_label and valid_mask for one dataset version under D{n}/.
 
-    print("[panel] building r_cs and y_label", flush=True)
-    pool_file = resolve_pool_path(job.cfg.offline_root, job.cfg.pool_path)
-    in_pool = pool_membership(read_pool(pool_file), job.trade_dates, sec_ids)
+    The market panel must already exist. A matching label_spec in that
+    directory's meta.json keeps the existing files.
+    """
+    panel = Path(panel_dir)
+    if not cfg.offline_root:
+        raise ValueError("必须指定 offline_root")
+    out = dataset_version_dir(panel, cfg.dataset_version)
+    out.mkdir(parents=True, exist_ok=True)
+    spec = label_spec(cfg)
+    meta_path = out / "meta.json"
+    if meta_path.is_file() and all((out / name).is_file() for name in _LABEL_FILES):
+        with meta_path.open("r", encoding="utf-8") as f:
+            existing = json.load(f)
+        if existing.get("label_spec") == spec:
+            return out
+
+    state = _load_state(panel / "state.json")
+    trade_dates = list(state.get("trade_dates") or [])
+    sec_ids = list(state.get("stocks") or [])
+    if not trade_dates or not sec_ids:
+        raise FileNotFoundError(f"行情面板尚未建好: {panel}")
+
+    daily = np.load(panel / "daily.npy", mmap_mode="r")
+    close = np.asarray(daily[:, :, 3], dtype=np.float64)
+    pre_close = np.load(panel / "pre_close.npy", mmap_mode="r")
+    is_open = np.isfinite(close)
+    mcap = np.load(panel / "mcap.npy", mmap_mode="r")
+    industry = None
+    if cfg.neutralize_label:
+        ind_path = panel / "industry.npy"
+        if not ind_path.is_file():
+            industry_arr = shenwan_industry_codes(cfg.offline_root, trade_dates, sec_ids)
+            np.save(ind_path, industry_arr)
+            industry = industry_arr
+        else:
+            industry = np.load(ind_path, mmap_mode="r")
+
+    print(
+        f"[labels] D{cfg.dataset_version} {trade_dates[0]}~{trade_dates[-1]} -> {out}",
+        flush=True,
+    )
+    pool_file = resolve_pool_path(cfg.offline_root, cfg.pool_path)
+    in_pool = pool_membership(read_pool(pool_file), trade_dates, sec_ids)
     r_cs, y_label, valid_mask = compute_r_and_labels(
-        close_adj=np.asarray(close_adj, dtype=np.float64),
-        pre_close_adj=np.asarray(pre_close_adj, dtype=np.float64),
+        close_adj=close,
+        pre_close_adj=np.asarray(pre_close, dtype=np.float64),
         is_open=np.asarray(is_open, dtype=bool),
         mcap=np.asarray(mcap, dtype=np.float64),
-        industry=industry,
-        cfg=job.cfg,
+        industry=None if industry is None else np.asarray(industry),
+        cfg=cfg,
         in_pool=in_pool,
     )
-    np.save(job.out_dir / "r_cs.npy", r_cs)
-    np.save(job.out_dir / "y_label.npy", y_label)
-    np.save(job.out_dir / "valid_mask.npy", valid_mask)
-    state["labels_done"] = True
-    _save_state(job.state_path, state)
-    return valid_mask
+    np.save(out / "r_cs.npy", r_cs)
+    np.save(out / "y_label.npy", y_label)
+    np.save(out / "valid_mask.npy", valid_mask)
+    for stale in ("x.bin", "stock_idx.npy", "day_offsets.npy", "frozen_stats.npz"):
+        stale_path = out / stale
+        if stale_path.is_file():
+            stale_path.unlink()
+
+    meta: Dict[str, Any] = {}
+    if meta_path.is_file():
+        with meta_path.open("r", encoding="utf-8") as f:
+            meta = json.load(f)
+    meta["label_spec"] = spec
+    tmp = meta_path.with_suffix(".json.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, meta_path)
+    return out
+
+
+def _minute_scale(job: _PanelJob, code: str, panel_dates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """一只股票在面板日期上的后复权因子和未复权成交量。不落盘。"""
+    stock = read_offline_stock(Path(job.cfg.offline_root) / "LX_STK_BASIC_DAILY" / code)
+    rows, src = align_stock_dates(stock["di"], panel_dates)
+    adj = np.full(len(panel_dates), np.nan, dtype=np.float64)
+    vol = np.full(len(panel_dates), np.nan, dtype=np.float64)
+    if len(rows):
+        adj[rows] = stock["adj_factor"][src]
+        vol[rows] = stock["volume_raw"][src]
+    return adj, vol
 
 
 def _step_minutes(
     job: _PanelJob,
     sec_ids: Sequence[str],
     daily: np.ndarray,
-    vol_n: np.ndarray,
-    adj_factor: np.ndarray,
-    is_open: np.ndarray,
 ) -> np.ndarray:
     """把 1 分钟年包收成后复权半小时线，写入 bar30m.npy 和 ms_valid.npy。"""
     state = job.state
@@ -465,7 +505,9 @@ def _step_minutes(
 
     date_to_i = {day: i for i, day in enumerate(job.trade_dates)}
     ticker_to_j = {code.split(".")[0]: j for j, code in enumerate(sec_ids)}
-    is_open_arr = np.asarray(is_open, dtype=bool)
+    is_open_arr = np.isfinite(np.asarray(daily[:, :, 3], dtype=np.float64))
+    panel_dates = np.array([int(day) for day in job.trade_dates], dtype=np.int32)
+    scale_cache: Dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     bars = open_npy(bar_path, (len(job.trade_dates), 8, len(sec_ids), 6), np.float32, np.nan)
     done = set(state.get("minute_years_done") or [])
@@ -491,13 +533,18 @@ def _step_minutes(
                 n_day = 0
             i = date_to_i[day]
             j = ticker_to_j[ticker]
+            code = sec_ids[j]
+            scales = scale_cache.get(code)
+            if scales is None:
+                scales = _minute_scale(job, code, panel_dates)
+                scale_cache[code] = scales
             price, volume = aggregate_half_hour(frame)
             bars[i, :, j, :] = apply_half_hour_adjust(
                 price,
                 volume,
-                float(adj_factor[i, j]),
+                float(scales[0][i]),
                 float(daily[i, j, 5]),
-                float(vol_n[i, j]),
+                float(scales[1][i]),
             )
             n_day += 1
         if current_day is not None:
@@ -545,7 +592,7 @@ def build_panel(
     2. 取日线与票池共同股票作为股票轴
     3. 逐股写入后复权日线（停牌/未开市日置 NaN）及复权因子、成交量、流通市值
     4. 按交易日读取申万一级行业（neutralize_label=True 时）
-    5. 计算全市场标准化收益率 r_cs 与中性化未来收益标签 y_label
+    5. 按该配置的数据集编号，把 r_cs、y_label、valid_mask 写入 D{n}/
     6. 将 1 分钟年包聚合成 8 根后复权半小时 K 线，写入 bar30m.npy 与 ms_valid.npy
        （skip_minutes=True 时跳过，ms_valid 全为 False，只供 day / week）
     """
@@ -569,11 +616,9 @@ def build_panel(
     job = _open_panel_job(cfg, begin_date, end_date)
     _step_calendar(job)
     sec_ids = _step_universe(job)
-    daily, close_adj, pre_close_adj, vol_n, adj_factor, mcap, is_open = _step_write_daily(
-        job, sec_ids
-    )
-    industry = _step_industry(job, sec_ids)
-    valid_mask = _step_labels(job, close_adj, pre_close_adj, is_open, mcap, industry, sec_ids)
+    daily, _, _ = _step_write_daily(job, sec_ids)
+    _step_industry(job, sec_ids)
+    write_dataset_labels(job.out_dir, cfg)
     if skip_minutes:
         bar_path = job.out_dir / "bar30m.npy"
         ms_valid_path = job.out_dir / "ms_valid.npy"
@@ -588,18 +633,17 @@ def build_panel(
                 job.state["minutes_done"] = False
                 _save_state(job.state_path, job.state)
     else:
-        ms_valid = _step_minutes(job, sec_ids, daily, vol_n, adj_factor, is_open)
+        ms_valid = _step_minutes(job, sec_ids, daily)
     meta = write_meta(
         job.out_dir,
         cfg,
         job.trade_dates,
         sec_ids,
-        np.asarray(valid_mask),
         np.asarray(ms_valid),
     )
     print(
         f"[panel] done dates={meta['n_dates']} stocks={meta['n_stocks']} "
-        f"valid_days={meta['valid_days']} ms_valid_days={meta['ms_valid_days']}",
+        f"ms_valid_days={meta['ms_valid_days']}",
         flush=True,
     )
     return meta

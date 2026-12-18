@@ -414,6 +414,7 @@ def train_and_evaluate(
     run_dir: Optional[str | Path] = None,
     cache_path: Optional[str | Path] = None,
     day_splits: Optional[Tuple[Sequence[int], Sequence[int], Sequence[int]]] = None,
+    extra_split: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """单个 seed 完整训练并在测试段上输出因子与截面指标。组合回测不在本仓库内。
 
@@ -459,6 +460,8 @@ def train_and_evaluate(
         "val": {"n_days": len(val_ds), "start": val_ds.dates[0], "end": val_ds.dates[-1]},
         "test": {"n_days": len(test_ds), "start": test_ds.dates[0], "end": test_ds.dates[-1]},
     }
+    if extra_split:
+        split_info.update(extra_split)
 
     if run_dir is not None:
         out_dir = Path(run_dir)
@@ -712,6 +715,7 @@ def _run_seed_worker(
     cache_path: str,
     verbose: bool,
     day_splits: Optional[Tuple[List[int], List[int], List[int]]] = None,
+    extra_split: Optional[Dict[str, object]] = None,
 ) -> None:
     """Top-level spawn worker for training a single seed on its bound GPU."""
     train_and_evaluate(
@@ -721,6 +725,7 @@ def _run_seed_worker(
         run_dir=Path(seed_dir),
         cache_path=Path(cache_path),
         day_splits=day_splits,
+        extra_split=extra_split,
     )
 
 

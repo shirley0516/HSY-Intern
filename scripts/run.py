@@ -22,9 +22,10 @@ if str(_ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 
-from cmm.build_dataset import build_panel
+from cmm.build_dataset import build_panel, label_spec, write_dataset_labels
 from cmm.config import (
     DEFAULT_SEQ_LEN,
+    DatasetConfig,
     FREQ_DATASET_VERSION,
     ModelConfig,
     TrainConfig,
@@ -89,17 +90,30 @@ def _normalize_val(v: object) -> object:
     return v
 
 
+def _panel_signature(dataset_dir: Path) -> dict:
+    meta = load_panel_meta(dataset_dir)
+    dates = list(meta["dates"])
+    return {
+        "n_dates": int(meta["n_dates"]),
+        "n_stocks": int(meta["n_stocks"]),
+        "first_date": str(dates[0]),
+        "last_date": str(dates[-1]),
+    }
+
+
 def _check_resume_compatibility(
     run_dir: Path,
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
     seed: int,
+    label_spec_now: dict,
+    panel_sig: dict,
 ) -> None:
     """Verify an already-completed seed directory matches the requested configuration."""
     cfg_path = run_dir / "config.json"
     if not cfg_path.is_file():
         raise RuntimeError(
-            f"已有目录 {run_dir} 缺少 config.json，无法确认配置一致性；请清理目录或加 --overwrite 重跑"
+            f"已有目录 {run_dir} 缺少 config.json，无法确认配置一致性。请删掉该期目录后重跑"
         )
     with open(cfg_path, "r", encoding="utf-8") as f:
         saved = json.load(f)
@@ -128,6 +142,12 @@ def _check_resume_compatibility(
             got = False if got is None else bool(got)
         if _normalize_val(got) != _normalize_val(exp):
             diffs.append(f"train.{k}: saved={got!r} != current={exp!r}")
+
+    saved_split = saved.get("split") or {}
+    if saved_split.get("label_spec") != label_spec_now:
+        diffs.append("split.label_spec 与当前数据集配置不一致")
+    if saved_split.get("panel") != panel_sig:
+        diffs.append("split.panel 与当前行情面板不一致")
 
     if diffs:
         summary = "; ".join(diffs[:6])
@@ -169,6 +189,8 @@ def _run_year_seeds(
     out_dir: Path,
     year: int,
     day_splits: Tuple[List[int], List[int], List[int]],
+    label_spec_now: dict,
+    panel_sig: dict,
     overwrite: bool = False,
 ) -> List[Path]:
     tasks = plan_seed_schedule(
@@ -184,7 +206,14 @@ def _run_year_seeds(
         metrics = run_dir / "metrics.json"
         factor_paths.append(factors)
         if not overwrite and factors.is_file() and metrics.is_file():
-            _check_resume_compatibility(run_dir, model_cfg, train_cfg, seed=task.seed)
+            _check_resume_compatibility(
+                run_dir,
+                model_cfg,
+                train_cfg,
+                seed=task.seed,
+                label_spec_now=label_spec_now,
+                panel_sig=panel_sig,
+            )
             continue
         todo.append((task, run_dir))
 
@@ -201,6 +230,7 @@ def _run_year_seeds(
                 run_dir=run_dir,
                 cache_path=cache_path,
                 day_splits=day_splits,
+                extra_split={"label_spec": label_spec_now, "panel": panel_sig},
             )
     else:
         ctx = mp.get_context("spawn")
@@ -223,6 +253,7 @@ def _run_year_seeds(
                             str(cache_path),
                             True,
                             day_splits,
+                            {"label_spec": label_spec_now, "panel": panel_sig},
                         ),
                     )
                     proc.start()
@@ -256,7 +287,16 @@ def _run_year_seeds(
 DATA = _ROOT / "data"
 PANEL, _, _ = cmm_artifact_dirs(_ROOT, "1", "1")
 FREQS = ("day", "week", "ms")
-PANEL_READY = ("daily.npy", "daily_vol.npy", "r_cs.npy", "y_label.npy", "valid_mask.npy", "meta.json")
+PANEL_READY = (
+    "daily.npy",
+    "daily_vol.npy",
+    "pre_close.npy",
+    "mcap.npy",
+    "industry.npy",
+    "bar30m.npy",
+    "ms_valid.npy",
+    "meta.json",
+)
 
 
 def dirs_for(freq: str) -> tuple[Path, Path, Path]:
@@ -295,7 +335,14 @@ def ensure_panel() -> None:
 
 def roll(freq: str) -> None:
     dataset, model, result = dirs_for(freq)
-    cache = frequency_cache_dir(dataset, FREQ_DATASET_VERSION[freq])
+    version = FREQ_DATASET_VERSION[freq]
+    label_cfg = DatasetConfig.from_json(dataset / f"D{version}.json")
+    label_cfg.offline_root = str(DATA)
+    label_cfg.dataset_dir = str(dataset)
+    write_dataset_labels(dataset, label_cfg)
+    labels_now = label_spec(label_cfg)
+    panel_sig = _panel_signature(dataset)
+    cache = frequency_cache_dir(dataset, version)
     model_cfg, train_cfg = load_model_experiment_config(model.with_suffix(".json"))
     train_cfg = replace(
         train_cfg,
@@ -323,6 +370,7 @@ def roll(freq: str) -> None:
         frozen_end=train_cfg.frozen_end,
         frozen_mad_n=train_cfg.frozen_mad_n,
         cache_dir=train_cfg.cache_dir,
+        dataset_version=dataset_version,
     )
     dates = load_panel_meta(train_cfg.dataset_dir)["dates"]
     eligible = compute_eligible_day_indices(
@@ -353,6 +401,8 @@ def roll(freq: str) -> None:
             "period_origin": int(train_cfg.period_origin),
             "years": years,
             "purge_days": int(train_cfg.purge_days),
+            "label_spec": labels_now,
+            "panel": panel_sig,
         },
     )
 
@@ -365,6 +415,8 @@ def roll(freq: str) -> None:
             out_dir=out_dir,
             year=year,
             day_splits=day_splits,
+            label_spec_now=labels_now,
+            panel_sig=panel_sig,
             overwrite=False,
         )
         period = period_name(year, train_cfg.period_origin)
@@ -378,11 +430,17 @@ def roll(freq: str) -> None:
             flush=True,
         )
 
-    saved = sorted(
-        result_dir.glob("P*/ens.parquet"),
-        key=lambda path: int(path.parent.name[1:]),
-    )
-    frames = [pd.read_parquet(path) for path in saved] or pieces
+    frames = []
+    for path in sorted(result_dir.glob("P*/ens.parquet")):
+        suffix = path.parent.name[1:]
+        if not suffix.isdigit():
+            continue
+        year = int(train_cfg.period_origin) + int(suffix) - 1
+        if year not in years:
+            continue
+        frames.append(pd.read_parquet(path))
+    if not frames:
+        frames = pieces
     all_factors = pd.concat(frames, axis=0).sort_index()
     dest = result_dir / "factors.parquet"
     _write_parquet_atomic(all_factors, dest, index=True)

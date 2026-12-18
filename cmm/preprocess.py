@@ -127,8 +127,11 @@ def preprocess_cross_section_matrix(
         fin = np.isfinite(sub)
         mean = np.nanmean(sub, axis=0, keepdims=True)
         std = np.nanstd(sub, axis=0, ddof=0, keepdims=True)
-        safe_std = np.where(std >= eps, std, 1.0)
-        z = np.where(std >= eps, (sub - mean) / safe_std, 0.0)
+        # A column that is constant up to float32 rounding (for example the last
+        # half-hour close divided by the daily close) must stay 0, not O(1) noise.
+        informative = std >= max(float(eps), 1e-4)
+        safe_std = np.where(informative, std, 1.0)
+        z = np.where(informative, (sub - mean) / safe_std, 0.0)
         z = np.where(fin, z, fill_scalar)
         out[:, has_two] = z
 

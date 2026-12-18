@@ -250,5 +250,8 @@ def apply_half_hour_adjust(
     out = np.full((8, 6), np.nan, dtype=np.float32)
     present = np.isfinite(price[:, 3])
     out[present, :5] = (price[present, :5] * factor).astype(np.float32)
-    out[present, 5] = (day_turnover * (volume[present] / day_volume)).astype(np.float32)
+    if np.isfinite(day_volume) and day_volume > 0.0 and np.isfinite(day_turnover):
+        out[present, 5] = (day_turnover * (volume[present] / day_volume)).astype(np.float32)
+    else:
+        out[present, 5] = np.float32(0.0)
     return out

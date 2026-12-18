@@ -37,7 +37,7 @@
     "train_ratio": 0.6,
     "val_ratio": 0.2,
     "purge_days": 11,
-    "test_start_year": 2017,
+    "test_start_year": 2018,
     "test_end_year": 2026,
     "period_origin": 2017,
     "loss_type": "neg_ic",
