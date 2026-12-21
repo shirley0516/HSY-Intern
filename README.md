@@ -45,7 +45,7 @@ $\sigma$ 是时间维 softmax。生产 alpha 由这 20 个日权重加权得到�
 | `data/data.py` | `data/data.py`，只读已有离线库；周 K 由日线聚合 |
 | `dataset/build.py` | `dataset/build.py`，从面板构造每日样本 |
 | `training/dataset.py` | `training/dataset.py`，读取样本，按开仓年切分，训练和验证检查 `y` |
-| `training/trainer.py` | `training/trainer.py`，训练、加载、独立预测；滚动循环在 `training/roll.py` |
+| `training/trainer.py` | `training/trainer.py`，训练、加载、独立预测和按年滚动 |
 | `models/` | `models/cmm.py` |
 | `utils/logger.py` | `utils/logger.py` |
 | `run.py` | 项目根目录 `run.py` |
