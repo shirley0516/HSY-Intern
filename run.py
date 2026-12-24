@@ -103,7 +103,7 @@ def predict(experiment: str, year: int, replay: bool = False, seed: Optional[int
     freq, version, model_cfg, train_cfg, days = _predict_days(experiment, year)
     period = period_name(year, train_cfg.period_origin)
     seed = int(train_cfg.seeds[0] if seed is None else seed)
-    seed_dir = ROOT / "trainings" / experiment / period / f"seed{seed}"
+    seed_dir = ROOT / "runs" / experiment / period / f"seed{seed}"
     ckpt = seed_dir / "best.pt"
     out = seed_dir / "predict_pred.parquet"
     with log_stage(ROOT / "logs/training" / experiment / "main.log", "prediction") as logger:

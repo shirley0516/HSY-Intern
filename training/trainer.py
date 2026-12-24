@@ -672,7 +672,7 @@ def train_and_evaluate(
 ) -> Dict[str, object]:
     """单个 seed 完整训练并在测试段上输出因子与截面指标。组合回测不在本仓库内。
 
-    Outputs saved under `outputs/{freq}/cmm-d{x}-t{y}_s{seed}_{YYYYMMDD_HHMMSS}/`:
+    Outputs saved under `runs/{experiment}/P{n}/seed{seed}/`:
       - cmm-d{x}-t{y}.pt      : best checkpoint (x=dataset_version, y=model_version)
       - config.json           : full model/train/version config snapshot (top-level `run_dir`)
       - train.log             : timestamped training & evaluation log

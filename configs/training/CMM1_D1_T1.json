@@ -16,7 +16,7 @@
     "dataset_dir": "dataset",
     "cache_dir": "dataset/cmm/D1/P1/samples",
     "freq": "day",
-    "output_dir": "trainings/CMM1_D1_T1",
+    "output_dir": "runs/CMM1_D1_T1",
     "run_name": null,
     "T": 20,
     "L": null,

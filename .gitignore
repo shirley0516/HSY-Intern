@@ -3,6 +3,7 @@ guide.zip
 dataset/*
 !dataset/*.py
 trainings/
+runs/
 results/
 dataset_smoke/
 data/*

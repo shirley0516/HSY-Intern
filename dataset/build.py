@@ -637,7 +637,7 @@ class TrainConfig:
     cache_dir: Optional[str] = None  # None -> `<dataset_dir>/cache`
     freq: FreqType = "day"
     dataset_version: Optional[str] = None  # None -> FREQ_DATASET_VERSION[freq]
-    output_dir: str = "outputs"
+    output_dir: str = "runs"
     run_name: Optional[str] = None  # None -> auto `cmm-d{x}-t{y}_s{seed}_{YYYYMMDD_HHMMSS}`
 
     # Dynamic window & time-decay hyperparameters (changeable without rebuilding dataset)
@@ -725,7 +725,7 @@ def cmm_artifact_dirs(
     family: str = "cmm",
     family_version: str = "1",
 ) -> Tuple[Path, Path, Path]:
-    """行情在 dataset/。训练代码在 training/，训练结果在 trainings/。
+    """行情在 dataset/。训练代码在 training/，训练结果在 runs/。
 
     D 与 T 用同一个数字：日频 CMM1_D1_T1，周频 CMM1_D2_T2，半小时 CMM1_D3_T3。
     """
@@ -737,7 +737,7 @@ def cmm_artifact_dirs(
     )
     return (
         root / "dataset",
-        root / "trainings" / tag,
+        root / "runs" / tag,
         root / "results" / tag,
     )
 
