@@ -676,7 +676,7 @@ def train_and_evaluate(
       - cmm-d{x}-t{y}.pt      : best checkpoint (x=dataset_version, y=model_version)
       - config.json           : full model/train/version config snapshot (top-level `run_dir`)
       - train.log             : timestamped training & evaluation log
-      - metrics.json          : validation/test IC/RankIC metrics, weight stats, epoch history
+      - train_metrics.json    : validation/test IC/RankIC metrics, weight stats, epoch history
       - test_factors.parquet  : test cross-sectional factors (tradeDate, secID, alpha, y_label)
     """
     device = resolve_device(train_cfg.device)
@@ -737,7 +737,7 @@ def train_and_evaluate(
     ckpt_path = out_dir / "best.pt"
     log_path = out_dir / "train.log"
     config_path = out_dir / "config.json"
-    metrics_path = out_dir / "metrics.json"
+    metrics_path = out_dir / "train_metrics.json"
     factors_path = out_dir / "test_factors.parquet"
     pred_path = out_dir / "predict_pred.parquet"
     seed_log_path = None
@@ -1156,7 +1156,7 @@ def train_ensemble(
 
     ens_log_path = ens_dir / "ensemble.log"
     ens_config_path = ens_dir / "config.json"
-    ens_metrics_path = ens_dir / "metrics.json"
+    ens_metrics_path = ens_dir / "train_metrics.json"
     ens_factors_path = ens_dir / "test_factors.parquet"
 
     all_dates = load_panel_meta(train_cfg.dataset_dir)["dates"]
@@ -1271,7 +1271,7 @@ def train_ensemble(
                     raise RuntimeError(f"并行 seed 训练失败: {failed}")
 
             for sdir in seed_dirs:
-                with open(sdir / "metrics.json", "r", encoding="utf-8") as f:
+                with open(sdir / "train_metrics.json", "r", encoding="utf-8") as f:
                     seed_results.append(json.load(f))
 
         # Equal-weight average of test alpha by (tradeDate, secID); keep all seed dirs intact
@@ -1510,7 +1510,7 @@ def _run_year_seeds(
     for task in tasks:
         run_dir = out_dir / period_name(year, train_cfg.period_origin) / f"seed{task.seed}"
         factors = run_dir / "test_factors.parquet"
-        metrics = run_dir / "metrics.json"
+        metrics = run_dir / "train_metrics.json"
         factor_paths.append(factors)
         if not overwrite and factors.is_file() and metrics.is_file():
             _check_resume_compatibility(

@@ -106,12 +106,13 @@ trainings/{实验全名}/
 ├── training_config.json
 ├── P1/seed3407/
 │   ├── best.pt
+│   ├── train_metrics.json
 │   └── predict_pred.parquet
 ├── predict_pred_seed3407.parquet
 └── predict_pred.parquet
 ```
 
-回测读取决策日宽表 `trainings/{实验全名}/predict_pred.parquet`。行索引 `date` 为八位整数，列是通联 `secID`，缺失保留 `NaN`。
+`train_metrics.json` 记录训练标签上的验证/测试 IC、RankIC 和 20 日权重，口径不同于回测框架回传的 `metrics.json`。回测读取决策日宽表 `trainings/{实验全名}/predict_pred.parquet`。行索引 `date` 为八位整数，列是通联 `secID`，缺失保留 `NaN`。
 
 查询进度时先看 `logs/training/{实验全名}/main.log` 的完成标记，再按 seed 查看轮次、验证 RankIC 和 20 个日权重。
 
