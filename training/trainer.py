@@ -673,7 +673,7 @@ def train_and_evaluate(
     """单个 seed 完整训练并在测试段上输出因子与截面指标。组合回测不在本仓库内。
 
     Outputs saved under `runs/{experiment}/P{n}/seed{seed}/`:
-      - cmm-d{x}-t{y}.pt      : best checkpoint (x=dataset_version, y=model_version)
+      - best.pt               : best checkpoint
       - config.json           : full model/train/version config snapshot (top-level `run_dir`)
       - train.log             : timestamped training & evaluation log
       - train_metrics.json    : validation/test IC/RankIC metrics, weight stats, epoch history
@@ -1121,7 +1121,7 @@ def train_ensemble(
     """完整训练多个 seed 并按 `tradeDate + secID` 等权平均测试集 alpha 写入 `_ens` 目录。
 
     - 每日样本只读取一次，所有 seed 与所有 epoch 共用，禁止重复建库。
-    - 每个 seed 的目录保留 `cmm-d{x}-t{y}.pt` 与 `test_factors.parquet` 供单独回测，禁止删除。
+    - 每个 seed 的目录保留 `best.pt` 与 `test_factors.parquet` 供单独回测，禁止删除。
     - 仅对测试集 alpha 等权平均，不平均模型参数。
     - 多卡 CUDA 环境下通过 `spawn` 子进程按 `i % n_gpus` 绑卡并发，默认每卡 1 进程（4 卡时 4+2），
       `jobs_per_gpu=2` 时按卡并发；无 CUDA 时串行执行，不使用 DataParallel。
@@ -1650,7 +1650,7 @@ def ensure_panel(need_minutes: bool = False) -> None:
 
 def roll(freq: str, version: str) -> None:
     dataset, model, _result = dirs_for(version)
-    experiment = f"CMM1_D{version}_T{version}"
+    experiment = f"cmm1_D{version}_T{version}"
     label_cfg = DatasetConfig.from_json(_ROOT / "configs" / "dataset" / f"D{version}.json")
     label_cfg.offline_root = str(DATA)
     label_cfg.dataset_dir = str(dataset)

@@ -539,9 +539,9 @@ def experiment_model_tag(
     model_version: str,
     dataset_version: Optional[str] = None,
 ) -> str:
-    """权重文件名。日频 cmm-d1-t1，周频 cmm-d2-t2，半小时 5 天 cmm-d3-t3，3 天 cmm-d4-t4。"""
+    """实验全名。日频 cmm1_D1_T1，周频 cmm1_D2_T2，半小时 cmm1_D3_T3，短窗口 cmm1_D4_T4。"""
     version = FREQ_DATASET_VERSION[freq] if dataset_version is None else str(dataset_version)
-    return f"cmm-d{version}-t{model_version}"
+    return f"cmm1_D{version}_T{model_version}"
 
 DEFAULT_SEEDS: Tuple[int, ...] = (3407, 0, 42, 1, 2, 1234, 7, 8, 9, 10)
 DEFAULT_FEATURE_NAN_TOLERANCE: int = 2
@@ -638,7 +638,7 @@ class TrainConfig:
     freq: FreqType = "day"
     dataset_version: Optional[str] = None  # None -> FREQ_DATASET_VERSION[freq]
     output_dir: str = "runs"
-    run_name: Optional[str] = None  # None -> auto `cmm-d{x}-t{y}_s{seed}_{YYYYMMDD_HHMMSS}`
+    run_name: Optional[str] = None  # None -> auto `cmm1_D{x}_T{y}_s{seed}_{YYYYMMDD_HHMMSS}`
 
     # Dynamic window & time-decay hyperparameters (changeable without rebuilding dataset)
     T: int = 20
@@ -727,11 +727,11 @@ def cmm_artifact_dirs(
 ) -> Tuple[Path, Path, Path]:
     """行情在 dataset/。训练代码在 training/，训练结果在 runs/。
 
-    D 与 T 用同一个数字：日频 CMM1_D1_T1，周频 CMM1_D2_T2，半小时 CMM1_D3_T3。
+    D 与 T 用同一个数字：日频 cmm1_D1_T1，周频 cmm1_D2_T2，半小时 cmm1_D3_T3。
     """
     root = Path(project_root)
     tag = (
-        f"{family.upper()}{family_version}"
+        f"{family}{family_version}"
         f"_{version_dir_name('D', dataset_version)}"
         f"_{version_dir_name('T', model_version)}"
     )
@@ -786,7 +786,7 @@ def save_model_experiment_config(
     if dataset_version is not None:
         payload["dataset_version"] = str(dataset_version)
     payload["model_version"] = str(model_cfg.model_version)
-    payload["model_arch"] = "CMM1"
+    payload["model_arch"] = "cmm1"
     payload["dataset_prefix"] = f"cmm/D{train_cfg.resolved_dataset_version()}"
     if split_info is not None:
         payload["split"] = split_info

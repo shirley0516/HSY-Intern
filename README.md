@@ -75,9 +75,9 @@ dataset/cmm/D{m}/P1/samples/{YYYYMMDD}.parquet
 ```bash
 python -m pip install -r requirements.txt
 python -B run.py build --dataset 1
-python -B run.py train --experiment CMM1_D1_T1
-python -B run.py predict --experiment CMM1_D1_T1 --year 2017
-python -B run.py replay --experiment CMM1_D1_T1 --year 2017
+python -B run.py train --experiment cmm1_D1_T1
+python -B run.py predict --experiment cmm1_D1_T1 --year 2017
+python -B run.py replay --experiment cmm1_D1_T1 --year 2017
 ```
 
 `python -B run.py` 会依次建库、滚动训练，并对第一个实验的首个样本外年份做独立预测。完整历史建库和 10 个 seed 的滚动训练耗时较长。工作目录为项目根目录，训练、预测都从 `run.py` 进入。

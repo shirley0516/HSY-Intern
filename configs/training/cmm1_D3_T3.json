@@ -1,5 +1,5 @@
 {
-  "model_arch": "CMM1",
+  "model_arch": "cmm1",
   "dataset_prefix": "cmm/D3",
   "model_version": "3",
   "model": {
@@ -16,7 +16,7 @@
     "dataset_dir": "dataset",
     "cache_dir": "dataset/cmm/D3/P1/samples",
     "freq": "ms",
-    "output_dir": "runs/CMM1_D3_T3",
+    "output_dir": "runs/cmm1_D3_T3",
     "run_name": null,
     "T": 20,
     "L": null,

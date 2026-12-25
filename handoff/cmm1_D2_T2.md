@@ -1,10 +1,10 @@
-# CMM1_D2_T2
+# cmm1_D2_T2
 
 ## 1 实验信息
 
 - 数据集：cmm/D2
-- 基线实验：CMM1_D1_T1
-- 配置文件：configs/training/CMM1_D2_T2.json
+- 基线实验：cmm1_D1_T1
+- 配置文件：configs/training/cmm1_D2_T2.json
 
 ## 2 实验目的
 

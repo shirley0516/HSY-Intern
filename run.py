@@ -27,10 +27,10 @@ DATA = ROOT / "data"
 DATASET = ROOT / "dataset"
 
 EXPERIMENTS = {
-    "CMM1_D1_T1": ("day", "1"),
-    "CMM1_D2_T2": ("week", "2"),
-    "CMM1_D3_T3": ("ms", "3"),
-    "CMM1_D4_T4": ("ms", "4"),
+    "cmm1_D1_T1": ("day", "1"),
+    "cmm1_D2_T2": ("week", "2"),
+    "cmm1_D3_T3": ("ms", "3"),
+    "cmm1_D4_T4": ("ms", "4"),
 }
 
 
@@ -47,7 +47,7 @@ def build(versions: list[str], begin_date: str, end_date: str) -> None:
     for version in versions:
         cfg_raw = read_json(CONFIG / "dataset" / f"D{version}.json")
         cfg = DatasetConfig.from_json(CONFIG / "dataset" / f"D{version}.json")
-        train_like = read_json(CONFIG / "training" / f"CMM1_D{version}_T{version}.json")["train"]
+        train_like = read_json(CONFIG / "training" / f"cmm1_D{version}_T{version}.json")["train"]
         skip_minutes = cfg.freq != "ms"
         log_path = ROOT / "logs/dataset/cmm" / f"D{version}" / "P1" / f"{date.today().strftime('%Y%m%d')}.log"
         with log_stage(log_path, "dataset") as logger:
@@ -152,7 +152,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", nargs="?", default="all", choices=["all", "build", "train", "predict", "replay"])
     parser.add_argument("--dataset", default="1,2,3,4")
-    parser.add_argument("--experiment", default="CMM1_D1_T1,CMM1_D2_T2,CMM1_D3_T3,CMM1_D4_T4")
+    parser.add_argument("--experiment", default="cmm1_D1_T1,cmm1_D2_T2,cmm1_D3_T3,cmm1_D4_T4")
     parser.add_argument("--year", type=int, default=0)
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--begin", default="20060104")
