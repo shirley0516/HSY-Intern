@@ -10,7 +10,14 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from dataset.build import CrossSectionSample, load_day_samples, load_panel_meta, make_time_decay, sample_dir
+from dataset.build import (
+    CrossSectionSample,
+    apply_frozen_mad,
+    load_day_samples,
+    load_panel_meta,
+    make_time_decay,
+    sample_dir,
+)
 
 
 def feature_lookback_days(
@@ -248,6 +255,7 @@ class CMMSampleDataset(Dataset):
         half_life: float = 10.0,
         require_y: bool = True,
         min_stocks: int = 2,
+        frozen_stats: Optional[dict] = None,
     ) -> None:
         self.dataset_dir = Path(dataset_dir)
         self.sample_folder = Path(sample_folder)
@@ -259,6 +267,7 @@ class CMMSampleDataset(Dataset):
         self.half_life = float(half_life)
         self.require_y = bool(require_y)
         self.min_stocks = int(min_stocks)
+        self.frozen_stats = frozen_stats
         meta = load_panel_meta(self.dataset_dir)
         self.all_dates = [str(d) for d in meta["dates"]]
         self.lam_tensor = torch.from_numpy(make_time_decay(self.T, self.half_life))
@@ -282,6 +291,8 @@ class CMMSampleDataset(Dataset):
             raise FileNotFoundError(f"缺少样本 {path}")
         rows = load_day_samples(path)
         x = _as_2d(rows["x"], self.L * 6).reshape(len(rows), self.L, 6)
+        if self.frozen_stats is not None:
+            x = apply_frozen_mad(x, self.frozen_stats, fill_value=None)
         r = _as_2d(rows["r"], self.T)
         y = rows["y"].to_numpy(dtype=np.float32)
         stocks = rows["stock_id"].astype(str).to_numpy()

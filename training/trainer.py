@@ -41,7 +41,7 @@ from dataset.build import (
     LossType,
 )
 from models import CMMModel
-from data.data import minute_year_archives
+from data.data import minute_data_dir
 from training.dataset import (
     CMMSampleDataset,
     default_sample_folder,
@@ -94,6 +94,8 @@ def _engine_from_cfg(
         frozen_mad_n=train_cfg.frozen_mad_n,
         T=train_cfg.T,
         load_y=False,
+        fit_frozen=payload is None,
+        apply_frozen=True,
     )
     if payload is not None:
         engine.restore_preprocess(payload.get("preprocess"))
@@ -496,10 +498,56 @@ def yearly_day_splits(
     )
 
 
+def period_frozen_end(
+    dates: Sequence[str],
+    year: int,
+    train_cfg: TrainConfig,
+    lookback: int,
+) -> str:
+    """该滚动期验证段的第一个决策日。冻结统计量只用这一天之前的样本。"""
+
+    split = split_rolling_period(
+        dates,
+        year,
+        label_end=int(train_cfg.label_end),
+        lookback=lookback,
+        min_train_open_year=2016 if train_cfg.freq == "ms" else None,
+        max_train_years=10,
+    )
+    return str(dates[split["valid_candidates"][0]])
+
+
+def fit_period_frozen_stats(train_cfg: TrainConfig, frozen_end: str) -> Optional[dict]:
+    """按该期截止日估计冻结统计量。半小时截面标准化不走这一步。"""
+
+    if train_cfg.x_preprocess != "frozen_2016":
+        return None
+    engine = DayFeatureEngine(
+        panel_dir=train_cfg.dataset_dir,
+        dataset_version=train_cfg.resolved_dataset_version(),
+        freq=train_cfg.freq,
+        seq_len=train_cfg.resolved_seq_len(),
+        week_bar_days=train_cfg.week_bar_days,
+        feature_nan_tolerance=train_cfg.feature_nan_tolerance,
+        winsorize_method=train_cfg.winsorize_method,
+        mad_n=train_cfg.mad_n,
+        quantile_limits=train_cfg.quantile_limits,
+        x_preprocess=train_cfg.x_preprocess,
+        frozen_end=frozen_end,
+        frozen_mad_n=train_cfg.frozen_mad_n,
+        T=train_cfg.T,
+        load_y=False,
+        fit_frozen=True,
+        apply_frozen=False,
+    )
+    return engine.frozen_stats
+
+
 def make_day_splits(
     train_cfg: TrainConfig,
     seq_len: int,
     cache_path: Optional[str | Path] = None,
+    frozen_stats: Optional[dict] = None,
 ) -> Tuple[CMMSampleDataset, CMMSampleDataset, CMMSampleDataset, Path]:
     """按开仓年滚动切分，并从每日样本构造训练输入。"""
 
@@ -513,6 +561,7 @@ def make_day_splits(
         L=seq_len,
         half_life=train_cfg.half_life,
         min_stocks=2,
+        frozen_stats=frozen_stats,
     )
     return (
         CMMSampleDataset(day_indices=train_idx, require_y=True, **common),
@@ -692,9 +741,25 @@ def train_and_evaluate(
     sample_folder = _sample_folder(train_cfg)
     if not sample_folder.is_dir():
         raise FileNotFoundError(f"缺少每日样本 {sample_folder}，请先执行 python -B run.py build")
+    dates = load_panel_meta(train_cfg.dataset_dir)["dates"]
+    lookback = feature_lookback_days(
+        freq=train_cfg.freq,
+        seq_len=seq_len,
+        week_bar_days=train_cfg.week_bar_days,
+        return_window=train_cfg.T,
+    )
+    if extra_split and extra_split.get("frozen_end"):
+        frozen_end = str(extra_split["frozen_end"])
+    elif day_splits is not None:
+        frozen_end = str(dates[int(day_splits[1][0])])
+    else:
+        frozen_end = period_frozen_end(dates, int(train_cfg.test_start_year), train_cfg, lookback)
+    train_cfg = replace(train_cfg, frozen_end=frozen_end)
+    frozen_stats = fit_period_frozen_stats(train_cfg, frozen_end)
+
     if day_splits is None:
         train_ds, val_ds, test_ds, resolved_cache = make_day_splits(
-            train_cfg, seq_len, cache_path=cache_path
+            train_cfg, seq_len, cache_path=cache_path, frozen_stats=frozen_stats
         )
     else:
         train_idx, val_idx, test_idx = day_splits
@@ -706,6 +771,7 @@ def train_and_evaluate(
             L=seq_len,
             half_life=train_cfg.half_life,
             min_stocks=2,
+            frozen_stats=frozen_stats,
         )
         train_ds = CMMSampleDataset(day_indices=train_idx, require_y=True, **common)
         val_ds = CMMSampleDataset(day_indices=val_idx, require_y=True, **common)
@@ -889,7 +955,11 @@ def train_and_evaluate(
                     frozen_end=train_cfg.frozen_end,
                     frozen_mad_n=train_cfg.frozen_mad_n,
                     T=train_cfg.T,
+                    fit_frozen=False,
+                    apply_frozen=True,
                 )
+                if frozen_stats is not None:
+                    engine.frozen_stats = frozen_stats
                 torch.save(
                     {
                         "model_name": model_tag,
@@ -1537,7 +1607,11 @@ def _run_year_seeds(
                 run_dir=run_dir,
                 cache_path=cache_path,
                 day_splits=day_splits,
-                extra_split={"label_spec": label_spec_now, "panel": panel_sig},
+                extra_split={
+                    "label_spec": label_spec_now,
+                    "panel": panel_sig,
+                    "frozen_end": train_cfg.frozen_end,
+                },
             )
     else:
         ctx = mp.get_context("spawn")
@@ -1560,7 +1634,11 @@ def _run_year_seeds(
                             str(cache_path),
                             True,
                             day_splits,
-                            {"label_spec": label_spec_now, "panel": panel_sig},
+                            {
+                                "label_spec": label_spec_now,
+                                "panel": panel_sig,
+                                "frozen_end": train_cfg.frozen_end,
+                            },
                         ),
                     )
                     proc.start()
@@ -1631,8 +1709,8 @@ def ensure_panel(need_minutes: bool = False) -> None:
     pool = DATA / "LX_STK_POOL_BASIC" / "advanceWholeMarketNew.parquet"
     if not daily.is_dir() or not pool.is_file():
         raise SystemExit(f"离线库不在 {DATA}。请把日线库和票池放在项目的 data/ 下。")
-    if need_minutes and not minute_year_archives(DATA):
-        raise SystemExit(f"半小时训练需要 {DATA} 下的 LX_STK_BASIC_1MIN_年份.tar 或 .tar.gz。")
+    if need_minutes and minute_data_dir(DATA) is None:
+        raise SystemExit(f"半小时训练需要 {DATA} 下未压缩的 LX_STK_BASIC_1MIN。")
     have_daily = all((PANEL / name).is_file() for name in ("daily.npy", "daily_vol.npy", "pre_close.npy", "mcap.npy", "industry.npy", "meta.json"))
     if have_daily and (not need_minutes or panel_has_minutes(PANEL)):
         print(f"已有面板 {PANEL}，跳过构建", flush=True)
@@ -1711,7 +1789,11 @@ def roll(freq: str, version: str) -> None:
             max_train_years=10,
             predict_eligible=eligible_x,
         )
-        _check_frozen_leakage(dates, day_splits[1], day_splits[2], year, train_cfg)
+        year_cfg = replace(
+            train_cfg,
+            frozen_end=period_frozen_end(dates, year, train_cfg, lookback),
+        )
+        _check_frozen_leakage(dates, day_splits[1], day_splits[2], year, year_cfg)
         planned_splits.append((year, day_splits))
 
     out_dir = Path(train_cfg.output_dir)
@@ -1790,7 +1872,10 @@ def roll(freq: str, version: str) -> None:
             )
             factor_paths = _run_year_seeds(
                 model_cfg=model_cfg,
-                train_cfg=train_cfg,
+                train_cfg=replace(
+                    train_cfg,
+                    frozen_end=period_frozen_end(dates, year, train_cfg, lookback),
+                ),
                 cache_path=samples,
                 out_dir=out_dir,
                 year=year,

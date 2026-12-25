@@ -5,9 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Sequence
 
-import io
-import tarfile
-
 import numpy as np
 import pandas as pd
 
@@ -64,8 +61,8 @@ def read_stock_daily(code: str, root: Optional[str | Path] = None) -> dict[str, 
     return read_offline_stock(folder)
 
 
-def has_minute_archives(root: Optional[str | Path] = None) -> bool:
-    return bool(minute_year_archives(resolve_offline_root(root)))
+def has_minute_data(root: Optional[str | Path] = None) -> bool:
+    return minute_data_dir(resolve_offline_root(root)) is not None
 
 
 def aggregate_week_bars(
@@ -270,64 +267,57 @@ def align_stock_dates(di: np.ndarray, panel_dates: np.ndarray) -> tuple[np.ndarr
     return pos[hit], np.flatnonzero(hit)
 
 
-_MINUTE_PREFIX = "LX_STK_BASIC_1MIN_"
+_MINUTE_DIR = "LX_STK_BASIC_1MIN"
 
 
-def minute_archive_year(path: str | Path) -> Optional[str]:
-    """从 `LX_STK_BASIC_1MIN_2016.tar` 或 `.tar.gz` 取出四位年份。"""
-    name = Path(path).name
-    if not name.startswith(_MINUTE_PREFIX):
-        return None
-    if name.endswith(".tar.gz"):
-        year = name[len(_MINUTE_PREFIX) : -len(".tar.gz")]
-    elif name.endswith(".tar"):
-        year = name[len(_MINUTE_PREFIX) : -len(".tar")]
-    else:
-        return None
-    if len(year) == 4 and year.isdigit():
-        return year
-    return None
+def minute_data_dir(root: str | Path) -> Optional[Path]:
+    """未压缩的 1 分钟目录：`LX_STK_BASIC_1MIN/YYYYMMDD/ticker.fth`。"""
+    path = Path(root) / _MINUTE_DIR
+    return path if path.is_dir() else None
 
 
-def minute_year_archives(root: str | Path) -> List[Path]:
-    """离线库根目录下的 1 分钟年包，按年份升序。`.tar` 和 `.tar.gz` 都认，同一年两份都在时用 `.tar.gz`。"""
-    found: dict[str, Path] = {}
-    base = Path(root)
-    for path in list(base.glob(f"{_MINUTE_PREFIX}*.tar.gz")) + list(base.glob(f"{_MINUTE_PREFIX}*.tar")):
-        year = minute_archive_year(path)
-        if year is None:
-            continue
-        previous = found.get(year)
-        if previous is None or path.name.endswith(".tar.gz"):
-            found[year] = path
-    return [found[year] for year in sorted(found)]
+def minute_years(root: str | Path) -> List[str]:
+    """未压缩 1 分钟目录里出现过的四位年份，升序。"""
+    folder = minute_data_dir(root)
+    if folder is None:
+        return []
+    years = {
+        path.name[:4]
+        for path in folder.iterdir()
+        if path.is_dir() and len(path.name) == 8 and path.name.isdigit()
+    }
+    return sorted(years)
 
 
-def read_minute_frame(archive: str | Path, day: str, ticker: str) -> pd.DataFrame:
-    """从年包里读出一只股票一天的 1 分钟线。"""
-    target = f"{day}/{ticker}.fth"
-    with tarfile.open(archive, "r:*") as tf:
-        for member in tf:
-            if member.isfile() and member.name.endswith(target):
-                return pd.read_feather(io.BytesIO(tf.extractfile(member).read()))
-    raise FileNotFoundError(target)
+def read_minute_frame(root: str | Path, day: str, ticker: str) -> pd.DataFrame:
+    """读出一只股票一天的未压缩 1 分钟线。"""
+    folder = minute_data_dir(root)
+    if folder is None:
+        raise FileNotFoundError(f"未找到未压缩 1 分钟目录: {Path(root) / _MINUTE_DIR}")
+    path = folder / day / f"{ticker}.fth"
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return pd.read_feather(path)
 
 
 def iter_minute_frames(
-    archive: str | Path,
+    root: str | Path,
+    year: str,
     keep: Optional[Callable[[str, str], bool]] = None,
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
-    """按包内顺序交出 (交易日, 6位代码, 1分钟表)。提供 keep 时跳过不需要的文件。"""
-    with tarfile.open(archive, "r:*") as tf:
-        for member in tf:
-            if not member.isfile() or not member.name.endswith(".fth"):
-                continue
-            parts = member.name.split("/")
-            day, ticker = parts[-2], parts[-1][:-4]
+    """按日期交出某一年的 (交易日, 6位代码, 1分钟表)。提供 keep 时跳过不需要的文件。"""
+    folder = minute_data_dir(root)
+    if folder is None:
+        raise FileNotFoundError(f"未找到未压缩 1 分钟目录: {Path(root) / _MINUTE_DIR}")
+    for day_dir in sorted(path for path in folder.iterdir() if path.is_dir() and path.name.startswith(year)):
+        day = day_dir.name
+        if len(day) != 8 or not day.isdigit():
+            continue
+        for path in sorted(day_dir.glob("*.fth")):
+            ticker = path.stem
             if keep is not None and not keep(day, ticker):
                 continue
-            frame = pd.read_feather(io.BytesIO(tf.extractfile(member).read()))
-            yield day, ticker, frame
+            yield day, ticker, pd.read_feather(path)
 
 
 def aggregate_half_hour(frame: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:

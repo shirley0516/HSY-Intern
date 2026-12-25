@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from data.data import has_minute_archives, resolve_offline_root
+from data.data import has_minute_data, resolve_offline_root
 from dataset.build import DatasetConfig, build_dataset, load_model_experiment_config, load_panel_meta, period_name
 from training.dataset import feature_lookback_days, split_rolling_period
 from training.trainer import loadModel, predictModel, roll
@@ -42,7 +42,7 @@ def build(versions: list[str], begin_date: str, end_date: str) -> None:
     resolve_offline_root(DATA)
     with log_stage(ROOT / "logs/data" / f"{date.today().strftime('%Y%m%d')}.log", "data") as logger:
         logger.info("读取已有离线库 %s，不额外下载", DATA)
-        logger.info("分钟年包可用: %s", has_minute_archives(DATA))
+        logger.info("未压缩分钟数据可用: %s", has_minute_data(DATA))
 
     for version in versions:
         cfg_raw = read_json(CONFIG / "dataset" / f"D{version}.json")

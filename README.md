@@ -59,7 +59,7 @@ $\sigma$ 是时间维 softmax。生产 alpha 由这 20 个日权重加权得到�
 2. 回看天数取特征窗口和收益窗口的较大值：D1 为 20，D2 为 100，D3 与 D4 为 20。
 3. 窗口最早一根缺失，或中间连续缺失超过 2 根，当天不用这只股票。只缺 1 根或 2 根时，用前面最近一根完整 K 线补上。
 4. 五个价格列除以决策日复权收盘价，换手率保持原值。
-5. 日频和周频用 2016 年 1 月 1 日之前的样本估计冻结统计量。半小时按当天截面处理。
+5. 日频和周频按滚动期估计冻结统计量，截止日是该期验证段的第一个决策日，只用这天之前的样本。半小时按当天截面处理。
 6. 标签是 T+1 收到 T+11 收的后复权收益，再做行业和对数流通市值中性化与截面标准化。未来价格未知时 `y` 保持空值。
 
 建库和训练走每日样本；独立预测用截至决策日的行情重算特征，并恢复 checkpoint 中的预处理参数。
@@ -75,12 +75,18 @@ dataset/cmm/D{m}/P1/samples/{YYYYMMDD}.parquet
 ```bash
 python -m pip install -r requirements.txt
 python -B run.py build --dataset 1
+python -B run.py build --dataset 2
+python -B run.py build --dataset 3
+python -B run.py build --dataset 4
 python -B run.py train --experiment cmm1_D1_T1
+python -B run.py train --experiment cmm1_D2_T2
+python -B run.py train --experiment cmm1_D3_T3
+python -B run.py train --experiment cmm1_D4_T4
 python -B run.py predict --experiment cmm1_D1_T1 --year 2017
 python -B run.py replay --experiment cmm1_D1_T1 --year 2017
+python -B run.py predict --experiment cmm1_D3_T3 --year 2018
+python -B run.py replay --experiment cmm1_D3_T3 --year 2018
 ```
-
-`python -B run.py` 会依次建库、滚动训练，并对第一个实验的首个样本外年份做独立预测。完整历史建库和 10 个 seed 的滚动训练耗时较长。工作目录为项目根目录，训练、预测都从 `run.py` 进入。
 
 日频、周频按年滚动，P1 到 P10 的样本外是 2017 到 2026。每期按开仓年划分：此前最多 10 年训练、上一年验证、当年预测。D3 和 D4 的分钟数据从 2016 年开始，样本外从 2018 到 2026，训练开仓年从 2016 年起。
 

@@ -20,8 +20,7 @@ from data.data import (
     align_stock_dates,
     apply_half_hour_adjust,
     iter_minute_frames,
-    minute_archive_year,
-    minute_year_archives,
+    minute_years,
     offline_stock_codes,
     offline_trade_dates,
     pool_membership,
@@ -63,6 +62,8 @@ class DayFeatureEngine:
         frozen_mad_n: float = 7.0,
         T: int = 20,
         load_y: bool = True,
+        fit_frozen: bool = True,
+        apply_frozen: bool = True,
     ) -> None:
         self.panel_dir = Path(panel_dir)
         self.dataset_version = str(dataset_version)
@@ -79,6 +80,8 @@ class DayFeatureEngine:
         self.frozen_mad_n = float(frozen_mad_n)
         self.T = int(T)
         self.load_y = bool(load_y)
+        self.fit_frozen = bool(fit_frozen)
+        self.apply_frozen = bool(apply_frozen)
 
         meta = load_panel_meta(self.panel_dir)
         self.dates = [str(d) for d in meta["dates"]]
@@ -115,7 +118,7 @@ class DayFeatureEngine:
             raise ValueError(f"Unsupported freq: {freq}")
 
         self.frozen_stats: Optional[dict] = None
-        if self.x_preprocess == "frozen_2016":
+        if self.x_preprocess == "frozen_2016" and self.fit_frozen:
             self.frozen_stats = self._fit_or_load_frozen_stats()
 
     def restore_preprocess(self, payload: Optional[Dict[str, Any]]) -> None:
@@ -212,8 +215,11 @@ class DayFeatureEngine:
                 return {"n_cand": n_cand, "dropped": dropped, "kept_idx": None, "x_norm": None}
         return {"n_cand": n_cand, "dropped": dropped, "kept_idx": kept_idx, "x_norm": x_norm}
 
+    def frozen_stats_path(self) -> Path:
+        return sample_manifest_path(self.panel_dir, self.dataset_version).parent / f"frozen_stats_{self.frozen_end}.npz"
+
     def _fit_or_load_frozen_stats(self) -> dict:
-        stats_path = sample_manifest_path(self.panel_dir, self.dataset_version).parent / "frozen_stats.npz"
+        stats_path = self.frozen_stats_path()
         if stats_path.is_file():
             loaded = np.load(stats_path)
             if str(loaded["frozen_end"]) == self.frozen_end and float(loaded["n_mad"]) == self.frozen_mad_n:
@@ -262,7 +268,9 @@ class DayFeatureEngine:
         if prepared is None or prepared["x_norm"] is None:
             return None
         x_norm = prepared["x_norm"]
-        if self.x_preprocess == "frozen_2016":
+        if self.x_preprocess == "frozen_2016" and not self.apply_frozen:
+            x_cs = np.asarray(x_norm, dtype=np.float32)
+        elif self.x_preprocess == "frozen_2016":
             assert self.frozen_stats is not None
             x_cs = apply_frozen_mad(x_norm, self.frozen_stats, fill_value=None)
         else:
@@ -301,6 +309,7 @@ class DayFeatureEngine:
             "week_bar_days": self.week_bar_days,
             "feature_nan_tolerance": self.feature_nan_tolerance,
             "x_preprocess": self.x_preprocess,
+            "sample_x": "normalized" if self.x_preprocess == "frozen_2016" and not self.apply_frozen else "standardized",
             "frozen_end": self.frozen_end,
             "frozen_mad_n": self.frozen_mad_n,
             "winsorize_method": self.winsorize_method,
@@ -498,6 +507,8 @@ def build_dataset(
         frozen_end=str(train_like.get("frozen_end", "20160101")),
         frozen_mad_n=float(train_like.get("frozen_mad_n", 7.0)),
         T=int(train_like.get("T", 20)),
+        fit_frozen=False,
+        apply_frozen=False,
     )
     samples = write_daily_samples(
         engine,
@@ -652,7 +663,7 @@ class TrainConfig:
     mad_n: float = 3.0
     quantile_limits: Tuple[float, float] = (0.01, 0.99)
     # cross_section: 当日截面 MAD/分位数去极值 + 标准化（与日期无关的通用库默认值）。
-    # frozen_2016: frozen_end 前整张面板中位数 ± frozen_mad_n 倍原始离差，之后固定（实盘日/周频最优）。
+    # frozen_2016: 每个滚动期用该期验证段开始前的样本估计中位数和离差，之后固定。
     x_preprocess: XPreprocess = "cross_section"
     # 换手率保持原值。True 会在建缓存时拒绝，避免沿用旧的对数换手。
     log_turnover: bool = False
@@ -1720,7 +1731,7 @@ def _step_minutes(
     sec_ids: Sequence[str],
     daily: np.ndarray,
 ) -> np.ndarray:
-    """把 1 分钟年包收成后复权半小时线，写入 bar30m.npy 和 ms_valid.npy。"""
+    """把未压缩 1 分钟线收成后复权半小时线，写入 bar30m.npy 和 ms_valid.npy。"""
     state = job.state
     bar_path = job.out_dir / "bar30m.npy"
     ms_valid_path = job.out_dir / "ms_valid.npy"
@@ -1732,14 +1743,10 @@ def _step_minutes(
         return np.load(ms_valid_path)
 
     years_needed = {day[:4] for day in job.trade_dates}
-    archives = [
-        p
-        for p in minute_year_archives(job.cfg.offline_root)
-        if minute_archive_year(p) in years_needed
-    ]
-    if not archives:
+    years = [year for year in minute_years(job.cfg.offline_root) if year in years_needed]
+    if not years:
         raise FileNotFoundError(
-            f"未找到覆盖 {job.trade_dates[0]}~{job.trade_dates[-1]} 的 1 分钟年包: {job.cfg.offline_root}"
+            f"未找到覆盖 {job.trade_dates[0]}~{job.trade_dates[-1]} 的未压缩 1 分钟目录: {job.cfg.offline_root}/LX_STK_BASIC_1MIN"
         )
 
     date_to_i = {day: i for i, day in enumerate(job.trade_dates)}
@@ -1756,14 +1763,13 @@ def _step_minutes(
         j = ticker_to_j.get(ticker)
         return i is not None and j is not None and bool(is_open_arr[i, j])
 
-    for archive in archives:
-        year = minute_archive_year(archive)
+    for year in years:
         if year in done:
             continue
-        print(f"[ms] {archive.name}", flush=True)
+        print(f"[ms] {year}", flush=True)
         current_day = None
         n_day = 0
-        for day, ticker, frame in iter_minute_frames(archive, keep=_keep):
+        for day, ticker, frame in iter_minute_frames(job.cfg.offline_root, year, keep=_keep):
             if day != current_day:
                 if current_day is not None:
                     bars.flush()
@@ -1802,7 +1808,7 @@ def _step_minutes(
         dtype=bool,
     )
     if not ms_valid.any():
-        raise ValueError("1 分钟年包未产生任何满足最小股票数的有效交易日")
+        raise ValueError("未压缩 1 分钟数据未产生任何满足最小股票数的有效交易日")
     np.save(ms_valid_path, ms_valid)
     state["minutes_done"] = True
     _save_state(job.state_path, state)
@@ -1832,7 +1838,7 @@ def build_panel(
     3. 逐股写入后复权日线（停牌/未开市日置 NaN）及复权因子、成交量、流通市值
     4. 按交易日读取申万一级行业（neutralize_label=True 时）
     5. 按该配置的数据集编号，把 r_cs、y_label、valid_mask、x_mask 写入 D{n}/
-    6. 将 1 分钟年包聚合成 8 根后复权半小时 K 线，写入 bar30m.npy 与 ms_valid.npy
+    6. 将未压缩 1 分钟线聚合成 8 根后复权半小时 K 线，写入 bar30m.npy 与 ms_valid.npy
        （skip_minutes=True 时跳过，ms_valid 全为 False，只供 day / week）
     """
     cfg = DatasetConfig.from_json(config_path) if config_path else DatasetConfig()
