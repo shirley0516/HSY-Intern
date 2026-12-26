@@ -1545,6 +1545,8 @@ def _check_frozen_leakage(
 ) -> None:
     if train_cfg.x_preprocess != "frozen_2016":
         return
+    if not str(train_cfg.frozen_end):
+        raise ValueError(f"样本外年份 {year} 缺少冻结统计量截止日")
     val_start = str(dates[val_idx[0]])
     if val_start < str(train_cfg.frozen_end):
         raise ValueError(

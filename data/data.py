@@ -1,4 +1,4 @@
-"""读取项目内已有离线库。周频特征由日线聚合，不额外下载。"""
+"""读取项目内已有离线库。周频先读日线，再构建周 K。不额外下载。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ DEFAULT_POOL = "LX_STK_POOL_BASIC/advanceWholeMarketNew.parquet"
 
 
 def resolve_offline_root(root: Optional[str | Path] = None) -> Path:
-    """离线库默认在项目 data/。只读本地文件。"""
+    """离线库默认在项目 data/。只读已有文件。"""
 
     path = Path(root) if root is not None else DEFAULT_OFFLINE_ROOT
     daily = path / "LX_STK_BASIC_DAILY"
@@ -63,6 +63,42 @@ def read_stock_daily(code: str, root: Optional[str | Path] = None) -> dict[str, 
 
 def has_minute_data(root: Optional[str | Path] = None) -> bool:
     return minute_data_dir(resolve_offline_root(root)) is not None
+
+
+def read_daily_window(
+    trade_dates: Sequence[str],
+    sec_ids: Sequence[str],
+    root: Optional[str | Path] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """从离线库读取一段日线。
+
+    返回 daily，形状 (日期, 股票, 6)，字段为高、开、低、收、vwap、换手；
+    以及 daily_vol，形状 (日期, 股票)，后复权成交量。非开市日为 NaN。
+    """
+
+    offline = resolve_offline_root(root)
+    panel = np.array([int(day) for day in trade_dates], dtype=np.int32)
+    daily = np.full((len(trade_dates), len(sec_ids), 6), np.nan, dtype=np.float32)
+    daily_vol = np.full((len(trade_dates), len(sec_ids)), np.nan, dtype=np.float32)
+    daily_root = offline / "LX_STK_BASIC_DAILY"
+    for j, code in enumerate(sec_ids):
+        stock = read_offline_stock(daily_root / code)
+        rows, src = align_stock_dates(stock["di"], panel)
+        if not len(rows):
+            continue
+        open_mask = stock["is_open"][src]
+        open_rows = rows[open_mask]
+        open_src = src[open_mask]
+        if not len(open_rows):
+            continue
+        daily[open_rows, j, 0] = stock["high"][open_src]
+        daily[open_rows, j, 1] = stock["open"][open_src]
+        daily[open_rows, j, 2] = stock["low"][open_src]
+        daily[open_rows, j, 3] = stock["close"][open_src]
+        daily[open_rows, j, 4] = stock["vwap"][open_src]
+        daily[open_rows, j, 5] = stock["turnover"][open_src]
+        daily_vol[open_rows, j] = stock["volume_adj"][open_src]
+    return daily, daily_vol
 
 
 def aggregate_week_bars(
@@ -135,6 +171,56 @@ def aggregate_week_bars(
         [week_high, week_open, week_low, week_close, week_vwap, week_turn],
         axis=-1,
     ).transpose(1, 0, 2)
+
+
+def build_week_bars(
+    daily: np.ndarray,
+    daily_vol: np.ndarray,
+    day_idx: int,
+    stock_idx: np.ndarray,
+    n_bars: int,
+    bar_days: int = 5,
+) -> np.ndarray:
+    """由已读入的日线构建决策日的周 K。"""
+
+    return aggregate_week_bars(
+        daily=daily,
+        daily_vol=daily_vol,
+        day_idx=day_idx,
+        stock_idx=stock_idx,
+        n_bars=n_bars,
+        bar_days=bar_days,
+    )
+
+
+def load_week_bars(
+    trade_dates: Sequence[str],
+    sec_ids: Sequence[str],
+    day: str | int,
+    n_bars: int = 20,
+    bar_days: int = 5,
+    root: Optional[str | Path] = None,
+) -> np.ndarray:
+    """读取决策日往前的日线，并构建 n_bars 根周 K。返回形状 (N, n_bars, 6)。"""
+
+    dates = [str(item) for item in trade_dates]
+    day_key = str(day)
+    if day_key not in dates:
+        raise ValueError(f"决策日不在交易日历中: {day_key}")
+    day_idx = dates.index(day_key)
+    total_days = int(n_bars) * int(bar_days)
+    start = day_idx - total_days + 1
+    if start < 0:
+        raise ValueError(f"决策日 {day_key} 的周频窗口需要 {total_days} 个交易日")
+    daily, daily_vol = read_daily_window(dates[start : day_idx + 1], sec_ids, root=root)
+    return build_week_bars(
+        daily=daily,
+        daily_vol=daily_vol,
+        day_idx=total_days - 1,
+        stock_idx=np.arange(len(sec_ids)),
+        n_bars=n_bars,
+        bar_days=bar_days,
+    )
 
 
 # 半小时线时间边界（闭区间 [lo, hi]）。A 股 1 分钟线按结束分钟标记：

@@ -31,7 +31,6 @@
     ],
     "x_preprocess": "cross_section",
     "log_turnover": false,
-    "frozen_end": "20160101",
     "frozen_mad_n": 7.0,
     "min_stocks_per_day": 30,
     "mmap": true,

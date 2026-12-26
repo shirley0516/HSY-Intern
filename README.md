@@ -23,7 +23,7 @@ gate(t) &= Sigmoid(Linear_3(hidden))
 \end{aligned}
 $$
 
-$hidden$ 取 GRU 最后一步隐藏状态。 $s_{mom}$ 和 $s_{rev}$ 为标量，在过去 $T$ 个交易日内共享。 $gate(t)$ 经线性层映射到 $T$ 维后逐维做 sigmoid。
+$hidden$ 取 GRU 最后一步隐藏状态。$s_{mom}$ 和 $s_{rev}$ 为标量，在过去 $T$ 个交易日内共享。$gate(t)$ 经线性层映射到 $T$ 维后逐维做 sigmoid。
 
 历史每日权重：
 
@@ -38,20 +38,30 @@ $\sigma$ 是时间维 softmax。生产 alpha 由这 20 个日权重加权得到�
 
 损失函数默认用负 IC。`mse` 按因子和标签的数值计算均方误差。
 
-## 项目结构与指南对应
+## 项目结构
 
-| 指南位置 | 本项目位置 |
+| 路径 | 作用 |
 | --- | --- |
-| `data/data.py` | `data/data.py`，只读已有离线库；周 K 由日线聚合 |
-| `dataset/build.py` | `dataset/build.py`，从面板构造每日样本 |
-| `training/dataset.py` | `training/dataset.py`，读取样本，按开仓年切分，训练和验证检查 `y` |
-| `training/trainer.py` | `training/trainer.py`，训练、加载、独立预测和按年滚动 |
-| `models/` | `models/cmm.py` |
-| `utils/logger.py` | `utils/logger.py` |
-| `run.py` | 项目根目录 `run.py` |
-| 训练配置 / 申请 | `configs/training/{实验全名}.json` 与 `handoff/{实验全名}.md` |
+| `data/data.py` | 读取已有离线库；周频读取日线并构建周 K |
+| `dataset/build.py` | 从面板构造每日样本 |
+| `training/dataset.py` | 读取样本，按开仓年切分，训练和验证检查 `y` |
+| `training/trainer.py` | 训练、加载、独立预测和按年滚动 |
+| `models/cmm.py` | CMM 模型 |
+| `utils/logger.py` | 日志 |
+| `run.py` | 建库、训练、预测入口 |
+| `configs/dataset/D{m}.json` | 样本定义 |
+| `configs/training/{实验全名}.json` | 训练方案 |
+| `handoff/{实验全名}.md` | 实验申请 |
 
 工作目录为项目根目录。依赖见 `requirements.txt`。输入是 `data/` 下已有的通联离线库，不额外下载。原始行情、面板、样本、日志和模型文件不随代码提交。
+
+实验全名形如 `cmm1_D1_T1`。样本写在 `dataset/cmm/D{m}/P1/`，其中 `P1` 覆盖全部年份。训练结果写在 `runs/{实验全名}/P{n}/`，其中 `P{n}` 是滚动训练期。
+
+日线和票池分别位于 `data/LX_STK_BASIC_DAILY/` 与 `data/LX_STK_POOL_BASIC/`。半小时实验读取未压缩目录：
+
+```text
+data/LX_STK_BASIC_1MIN/YYYYMMDD/ticker.fth
+```
 
 ## 特征与样本
 

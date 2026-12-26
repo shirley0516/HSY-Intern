@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 
 from data.data import (
     aggregate_half_hour,
-    aggregate_week_bars,
+    build_week_bars,
     align_stock_dates,
     apply_half_hour_adjust,
     iter_minute_frames,
@@ -58,7 +58,7 @@ class DayFeatureEngine:
         mad_n: float = 3.0,
         quantile_limits: tuple[float, float] = (0.01, 0.99),
         x_preprocess: XPreprocess = "cross_section",
-        frozen_end: str = "20160101",
+        frozen_end: str = "",
         frozen_mad_n: float = 7.0,
         T: int = 20,
         load_y: bool = True,
@@ -163,7 +163,7 @@ class DayFeatureEngine:
             ).transpose(1, 0, 2)
         if self.freq == "week":
             assert daily_vol is not None
-            return aggregate_week_bars(
+            return build_week_bars(
                 daily=daily,
                 daily_vol=daily_vol,
                 day_idx=t,
@@ -445,7 +445,7 @@ def build_features_for_day(
         mad_n=float(train_like.get("mad_n", 3.0)),
         quantile_limits=tuple(train_like.get("quantile_limits", (0.01, 0.99))),
         x_preprocess=train_like.get("x_preprocess", "cross_section"),
-        frozen_end=str(train_like.get("frozen_end", "20160101")),
+        frozen_end=str(train_like.get("frozen_end", "")),
         frozen_mad_n=float(train_like.get("frozen_mad_n", 7.0)),
         T=int(train_like.get("T", 20)),
     )
@@ -504,7 +504,7 @@ def build_dataset(
         mad_n=float(train_like.get("mad_n", 3.0)),
         quantile_limits=tuple(train_like.get("quantile_limits", (0.01, 0.99))),
         x_preprocess=train_like.get("x_preprocess", "cross_section"),
-        frozen_end=str(train_like.get("frozen_end", "20160101")),
+        frozen_end=str(train_like.get("frozen_end", "")),
         frozen_mad_n=float(train_like.get("frozen_mad_n", 7.0)),
         T=int(train_like.get("T", 20)),
         fit_frozen=False,
@@ -667,7 +667,7 @@ class TrainConfig:
     x_preprocess: XPreprocess = "cross_section"
     # 换手率保持原值。True 会在建缓存时拒绝，避免沿用旧的对数换手。
     log_turnover: bool = False
-    frozen_end: str = "20160101"
+    frozen_end: str = ""
     frozen_mad_n: float = 7.0
     min_stocks_per_day: int = 30
     mmap: bool = True
